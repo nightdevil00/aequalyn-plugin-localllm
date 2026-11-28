@@ -1,0 +1,12 @@
+{
+  "id": "localllm",
+  "label": "Local LLM",
+  "entry": "LocalLLM.qml",
+  "icon": "󰚩",
+  "group": "key",
+  "keys": "Super + Shift + A",
+  "about": "GUI chat for local Ollama / llama.cpp / OpenCode models with granted-file context.",
+  "version": "1.0.0",
+  "repo": "https://github.com/nightdevil00/aequalyn-plugin-localllm",
+  "widget": "LocalLLMButton.qml"
+}

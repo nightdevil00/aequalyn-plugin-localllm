@@ -1,0 +1,6 @@
+module localllm
+
+singleton LocalLLMH 1.0 LocalLLMH.qml
+LocalLLM 1.0 LocalLLM.qml
+ContextReader 1.0 ContextReader.qml
+Net 1.0 Net.qml

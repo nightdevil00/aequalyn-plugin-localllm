@@ -1,0 +1,80 @@
+#!/usr/bin/env python3
+"""Minimal loopback HTTP client for the localLLM plugin.
+
+Usage: llm-http METHOD TARGET [BODY-JSON] [TIMEOUT-SECONDS]
+
+Writes `STATUS <code>` and a newline first, then the response body verbatim as
+it arrives, flushed per chunk so streaming callers can parse NDJSON/SSE live.
+Only plain http:// to a loopback host is accepted: this helper cannot be used
+to reach anything off this machine. No external packages are used.
+"""
+import sys
+import urllib.error
+import urllib.request
+from urllib.parse import urlsplit
+
+
+def fail(message):
+    sys.stderr.write(message + "\n")
+    return 1
+
+
+def main():
+    if len(sys.argv) < 3:
+        return fail("usage: llm-http METHOD TARGET [BODY-JSON] [TIMEOUT-SECONDS]")
+
+    method = sys.argv[1].upper()
+    target = sys.argv[2]
+    body = sys.argv[3] if len(sys.argv) > 3 else ""
+    if method not in ("GET", "POST", "PUT", "DELETE", "HEAD"):
+        return fail("unsupported method")
+
+    try:
+        timeout = float(sys.argv[4]) if len(sys.argv) > 4 else 30.0
+    except ValueError:
+        timeout = 30.0
+
+    parts = urlsplit(target)
+    if parts.scheme != "http" or parts.hostname not in ("127.0.0.1", "localhost", "::1"):
+        return fail("only http loopback targets are allowed")
+
+    data = None
+    headers = {}
+    if body not in ("", "-"):
+        data = body.encode("utf-8")
+        headers["Content-Type"] = "application/json"
+
+    request = urllib.request.Request(target, data=data, headers=headers, method=method)
+    # Never route a loopback request through an ambient proxy.
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+    def emit(response):
+        sys.stdout.buffer.write(("STATUS %d\n" % response.status).encode("ascii"))
+        sys.stdout.buffer.flush()
+        read = getattr(response, "read1", response.read)
+        while True:
+            chunk = read(4096)
+            if not chunk:
+                break
+            sys.stdout.buffer.write(chunk)
+            sys.stdout.buffer.flush()
+
+    try:
+        with opener.open(request, timeout=timeout) as response:
+            emit(response)
+    except urllib.error.HTTPError as error:
+        sys.stdout.buffer.write(("STATUS %d\n" % error.code).encode("ascii"))
+        sys.stdout.buffer.flush()
+        while True:
+            chunk = error.read(4096)
+            if not chunk:
+                break
+            sys.stdout.buffer.write(chunk)
+            sys.stdout.buffer.flush()
+    except Exception as error:
+        return fail(str(error))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
