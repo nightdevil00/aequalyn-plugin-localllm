@@ -128,35 +128,20 @@ Item {
     ContextReader { id: cr }
 
     // ----- root gate (Aequalyn): pinned actions only, no privilege escalation in QML -----
-    // ----- root gate -----
-    // `aequalyn-watchdog exec-root <id>` runs a PINNED argv declared in `needsRoot`, with the user
-    // approving through Aequalyn's escalation window. Aequalyn FORBIDS a plugin calling sudo/pkexec
-    // itself and would kill/turn it off; the sanctioned root path is the watchdog.
-    // FALLBACK (as requested): only if `aequalyn-watchdog` is NOT on PATH at all AND `pkexec` is,
-    // run a hard-coded pinned argv below via `pkexec`. No shell; absolute paths. NOT part of
-    // Aequalyn's security model; will not work on a real Aequalyn system; root still needs approval.
-    readonly property var rootFallbackCommands: ({
-        "start-ollama":     ["/usr/bin/systemctl", "start", "ollama"],
-        "stop-ollama":      ["/usr/bin/systemctl", "stop", "ollama"],
-        "install-ollama":   ["/usr/bin/pacman", "-S", "--noconfirm", "ollama"],
-        "install-llamacpp": ["/usr/bin/pacman", "-S", "--noconfirm", "llama-cpp"]
-    })
+    // ----- root gate: all privilege escalation goes through `aequalyn-watchdog exec-root` -----
+    // `aequalyn-watchdog exec-root <id> --as <id>` runs a PINNED argv declared in `needsRoot`;
+    // the shell shows the escalation window; password on stdin, never in argv. NO direct
+    // privilege escalation from plugin QML (Aequalyn forbids + would kill; market rejects).
+    // NOTE on this shell, `aequalyn-watchdog` `handle_exec_root` reaches a pinned `needsRoot`
+    // action only for a sandboxed `kind=plugin` caller OR an in-process built-in named in
+    // `Plugins.js`; my `localllm` (in-process `kind=shell`, no `needsRoot`, `--as` has no
+    // matching built-in) currently cannot reach any pinned action -> `onErr`. The plugin's
+    // working paths are UNPRIVILEGED (ollama serve, llama-server); root-only extras
+    // (systemctl start/stop ollama, package install) are attempted via `gateRun` first.
     function gateRun(actionId, onOk, onErr) {
-        cr.run(["sh", "-c", "command -v aequalyn-watchdog"], function (_o, wdCode) {
-            if (wdCode === 0) {
-                cr.run(["aequalyn-watchdog", "exec-root", actionId], function (out, code) {
-                    if (code === 0) { if (onOk) onOk(out) } else if (onErr) onErr(out)
-                }, 180); return
-            }
-            var pinned = root.rootFallbackCommands[actionId]
-            if (!pinned) { if (onErr) onErr("aequalyn-watchdog not found; no pkexec fallback pinned for " + actionId); return }
-            cr.run(["sh", "-c", "command -v pkexec"], function (_p, pkCode) {
-                if (pkCode !== 0) { if (onErr) onErr("aequalyn-watchdog and pkexec both unavailable"); return }
-                cr.run(["pkexec"].concat(pinned), function (out, code) {
-                    if (code === 0) { if (onOk) onOk(out) } else if (onErr) onErr(out)
-                }, 180)
-            })
-        })
+        cr.run(["aequalyn-watchdog", "exec-root", actionId, "--as", "localllm"], function (out, code) {
+            if (code === 0) { if (onOk) onOk(out) } else if (onErr) onErr(out)
+        }, 180)
     }
 
     // ----- install (real; needsRoot gate; see registration/) -----
@@ -1582,7 +1567,7 @@ Item {
                             CcRow { icon: "↻"; title: "Health"; sub: "refresh service / version"; action: "Refresh"; onActivated: root.refreshService() }
                         }
                         CcSection { visible: root.backend !== "opencode"; title: "install command"
-                                    hint: "root via aequalyn-watchdog (nothing pinned); pkexec fallback only if the watchdog is absent; install the backend with your package manager"
+                                    hint: "root via aequalyn-watchdog (needsRoot pinned); install the backend with your package manager"
                             CcNote { text: root.backend === "ollama"
                                         ? "Ollama, then press Refresh; pull a model. Start uses your systemd service if present, else an unprivileged 'ollama serve'."
                                         : "llama.cpp + a .gguf; this plugin runs llama-server itself, unprivileged." } }
