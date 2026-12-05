@@ -128,12 +128,35 @@ Item {
     ContextReader { id: cr }
 
     // ----- root gate (Aequalyn): pinned actions only, no privilege escalation in QML -----
+    // ----- root gate -----
+    // `aequalyn-watchdog exec-root <id>` runs a PINNED argv declared in `needsRoot`, with the user
+    // approving through Aequalyn's escalation window. Aequalyn FORBIDS a plugin calling sudo/pkexec
+    // itself and would kill/turn it off; the sanctioned root path is the watchdog.
+    // FALLBACK (as requested): only if `aequalyn-watchdog` is NOT on PATH at all AND `pkexec` is,
+    // run a hard-coded pinned argv below via `pkexec`. No shell; absolute paths. NOT part of
+    // Aequalyn's security model; will not work on a real Aequalyn system; root still needs approval.
+    readonly property var rootFallbackCommands: ({
+        "start-ollama":     ["/usr/bin/systemctl", "start", "ollama"],
+        "stop-ollama":      ["/usr/bin/systemctl", "stop", "ollama"],
+        "install-ollama":   ["/usr/bin/pacman", "-S", "--noconfirm", "ollama"],
+        "install-llamacpp": ["/usr/bin/pacman", "-S", "--noconfirm", "llama-cpp"]
+    })
     function gateRun(actionId, onOk, onErr) {
-        // `aequalyn-watchdog exec-root <id>` runs a PINNED argv declared in
-        // needsRoot; user sees + approves. Falls back gracefully if unavailable.
-        cr.run(["aequalyn-watchdog", "exec-root", actionId], function (out, code) {
-            if (code === 0) { if (onOk) onOk(out) } else if (onErr) onErr(out)
-        }, 180)
+        cr.run(["sh", "-c", "command -v aequalyn-watchdog"], function (_o, wdCode) {
+            if (wdCode === 0) {
+                cr.run(["aequalyn-watchdog", "exec-root", actionId], function (out, code) {
+                    if (code === 0) { if (onOk) onOk(out) } else if (onErr) onErr(out)
+                }, 180); return
+            }
+            var pinned = root.rootFallbackCommands[actionId]
+            if (!pinned) { if (onErr) onErr("aequalyn-watchdog not found; no pkexec fallback pinned for " + actionId); return }
+            cr.run(["sh", "-c", "command -v pkexec"], function (_p, pkCode) {
+                if (pkCode !== 0) { if (onErr) onErr("aequalyn-watchdog and pkexec both unavailable"); return }
+                cr.run(["pkexec"].concat(pinned), function (out, code) {
+                    if (code === 0) { if (onOk) onOk(out) } else if (onErr) onErr(out)
+                }, 180)
+            })
+        })
     }
 
     // ----- install (real; needsRoot gate; see registration/) -----
@@ -159,56 +182,69 @@ Item {
 
     // ----- service start/stop (real) -----
     function startService() {
-        if (root.backend === "opencode") { root.serviceNote = "OpenCode manages its own service; refresh to check."; root.refreshService(); return }
         if (root.serviceBusy) return
         root.serviceBusy = true; root.serviceNote = "starting…"; root._cpuFallback = false
         if (root.backend === "opencode") {
-            cr.run(["opencode", "service", "status"], function (out) {
-                root.serviceNote = "OpenCode service " + (out.trim() || "unknown")
-                root.installLog = out
-            })
-            root.pollHealth()
+            // OpenCode manages its own service; ask it to start, then poll
+            cr.run(["opencode", "service", "start"], function () {
+                cr.run(["opencode", "service", "status"], function (out) { root.serviceNote = "OpenCode service " + (out.trim() || "unknown"); root.installLog = out })
+                root.pollHealth()
+            }, 30)
             return
         }
         if (root.backend === "ollama") {
             BE.health("ollama", root.baseUrl, function (ok) {
-                if (ok) { root.serviceBusy = false; root.refreshService(); return }
-                // 1) system service via root gate (systemctl start ollama)
-                root.gateRun("start-ollama", null, null)
-                // 2) user-mode fallback: own a child `ollama serve`
-                root.spawnServe()
-                root.pollHealth()
+                if (ok) { root.serviceBusy = false; root.serviceNote = ""; root.refreshService(); return }
+                // 1) system service via the root gate, only if `start-ollama` is pinned + approved
+                // 2) otherwise unprivileged user-mode `ollama serve` (no root needed)
+                root.gateRun("start-ollama",
+                    function () { root.pollHealth() },
+                    function () { root.spawnServe(); root.pollHealth() })
             })
-        } else {
-            root.spawnLlamaServer()
-            root.pollHealth()
+            return
         }
+        // llama.cpp: the plugin runs llama-server itself, unprivileged, on a picked .gguf
+        root.spawnLlamaServer(); root.pollHealth()
     }
     function spawnServe() {
         if (serveProc.running) return
-        serveProc.command = ["ollama", "serve"]
-        serveProc.running = true
+        // don't spawn a second server if one is already reachable (e.g. systemd started it, or `start-ollama` ran)
+        BE.health("ollama", root.baseUrl, function (ok) {
+            if (ok) { root.refreshService(); return }
+            serveProc.command = ["ollama", "serve"]
+            serveProc.running = true
+        })
     }
     Process { id: serveProc; onRunningChanged: root.refreshService() }
 
     function spawnLlamaServer(forceCpu) {
-        if (llamaProc.running) { llamaProc.running = false }
+        root.killLlama()
         var model = root.ggufModel
         if (!model) { root.serviceNote = "no .gguf model selected"; root.serviceBusy = false; return }
         var ngl = (forceCpu === true) ? 0 : root.nglGuess()
         llamaProc.command = ["llama-server", "-m", model, "--host", "127.0.0.1", "--port", String(root.effPort),
                              "-ngl", String(ngl), "-c", String(root.ctxSize), "--alias", "local"]
         llamaProc.running = true
-        root.loadedModel = "local"
+        root._stoppingLlama = false; root.serviceBusy = false
     }
-    Process { id: llamaProc; onRunningChanged: root.refreshService() }
+    Process { id: llamaProc; onRunningChanged: root.refreshService()
+        stderr: StdioCollector { id: llamaErr }
+        onExited: function (code) { var intentional = root._stoppingLlama === true; root._stoppingLlama = false; if (code !== 0 && !intentional) { root.serviceNote = "llama-server exited " + code + ": " + String(llamaErr.text || "").trim().split("\n").slice(-2).join(" "); root.serviceBusy = false; root.serviceRunning = false } } }
+    // hard-stop our own llama-server (child only; never Ollama's inner /usr/lib/ollama server)
+    function killLlama() {
+        root._stoppingLlama = true
+        var pid = 0
+        try { pid = Number(llamaProc.processId) || 0 } catch (e) { pid = 0 }
+        try { llamaProc.running = false } catch (e) {}
+        if (pid > 0) cr.run(["kill", "-TERM", String(pid)], function () {})
+    }
+    property bool _stoppingLlama: false
     property string ggufModel: ""          // path to a .gguf for llama.cpp
     property int ctxSize: 4096
     function nglGuess() {
-        var sizeGB = 1; var m = root.selectedModel; if (m && m.sizeGB) sizeGB = m.sizeGB
-        if (root.hardware.vramGB >= sizeGB * 1.1) return 99
-        if (root.hardware.vramGB <= 0) return 0
-        return Math.max(0, Math.floor(root.hardware.vramGB / sizeGB * 24))
+        // run llama-server on CPU (-ngl 0): reliable everywhere; _cpuFallback already retries CPU.
+        // (GPU offload can be re-enabled later; nothing is pinned.)
+        return 0
     }
 
     property int _healthTries: 0
@@ -228,7 +264,7 @@ Item {
             }
             BE.health(root.backend, root.baseUrl, function (ok) {
                 if (ok) { healthTimer.stop(); root.serviceBusy = false; root.serviceNote = ""; root.refreshService() }
-                else if (++root._healthTries === 24 && root.backend === "llamacpp" && !root._cpuFallback) {
+                else if (++root._healthTries === 24 && root.backend === "llamacpp" && !root._cpuFallback && llamaProc.running) {
                     // GPU build didn't come up -> respawn on CPU (-ngl 0), real fallback
                     root._cpuFallback = true; root.serviceNote = "GPU offload failed; retrying on CPU…"
                     root.spawnLlamaServer(true)
@@ -240,11 +276,30 @@ Item {
 
     function stopService() {
         healthTimer.stop()
-        if (root.backend === "opencode") { root.ocInterrupt(); root.serviceNote = "OpenCode service is managed by OpenCode; only this chat was stopped."; return }
-        if (serveProc.running) serveProc.running = false          // kill owned child
-        if (llamaProc.running) llamaProc.running = false
+        if (root.backend === "opencode") {
+            // opencode manages its own service; we only stop this chat
+            root.ocInterrupt(); root.serviceBusy = false
+            root.serviceNote = "OpenCode service is managed by OpenCode; only this chat was stopped."
+            root.serviceRunning = false; root.loadedModel = ""
+            return
+        }
+        if (serveProc.running) serveProc.running = false    // kill only what we started
+        root.killLlama()
+        // best-effort systemd stop, only if `stop-ollama` is pinned + approved; a system service you don't own isn't stopped
         if (root.backend === "ollama" && root.sysServiceActive) root.gateRun("stop-ollama", null, null)
-        root.serviceRunning = false; root.loadedModel = ""
+        root.serviceRunning = false; root.serviceBusy = false; root.loadedModel = ""; root.serviceNote = ""
+        root._healthTries = 0; root._cpuFallback = false
+        root.refreshService()
+    }
+
+    // switch backend cleanly: stop the current service + kill owned children first
+    function switchBackend(key) {
+        if (root.backend === key) return
+        root.stopService()                                   // uses the current backend
+        root.backend = key
+        root.loadedModel = ""; root.ocSessionId = ""; root.serviceNote = ""; root.serviceBusy = false
+        root.ggufModel = ""; root._cpuFallback = false
+        root.persist(); root.refreshService(); root.scanGGUF()
     }
 
     readonly property int effPort: root.port > 0 ? root.port : root.backendInfo.port
@@ -383,16 +438,30 @@ Item {
     }
 
     function loadModel(id) {
-        root.loadedModel = id; root.persist()
-        if (root.backend === "opencode") { root.ocSessionId = ""; return }
+        if (root.backend === "opencode") { root.ocSessionId = ""; root.loadedModel = id; root.persist(); return }
         if (root.backend === "ollama") {
-            BE.load("ollama", root.baseUrl, id, "30m", function () { root.refreshModels() })
-        } else { if (root.serviceRunning) root.spawnLlamaServer() }
+            // only mark loaded once Ollama confirms it warmed
+            BE.load("ollama", root.baseUrl, id, "30m", function (ok) {
+                if (ok) { root.loadedModel = id; root.persist() } else root.serviceNote = "could not load " + id
+                root.refreshModels()
+            })
+            return
+        }
+        // llama.cpp: (re)start llama-server on this .gguf; success is `serviceRunning` on the port
+        root.ggufModel = id; root.loadedModel = id; root.persist()
+        root.spawnLlamaServer(); root.pollHealth()
     }
     function unloadModel() {
-        var id = root.loadedModel; root.loadedModel = ""; root.persist()
-        if (root.backend === "opencode") { root.ocInterrupt(); root.ocSessionId = ""; return }
-        if (root.backend === "ollama" && id) BE.unload("ollama", root.baseUrl, id, function () { root.refreshModels() })
+        var id = root.loadedModel; var backend = root.backend
+        root.loadedModel = ""; root.persist()
+        if (backend === "opencode") { root.ocInterrupt(); root.ocSessionId = ""; return }
+        if (backend === "ollama" && id) { BE.unload("ollama", root.baseUrl, id, function () { root.refreshModels() }); return }
+        if (backend === "llamacpp") { // unload == stop llama-server
+            healthTimer.stop(); root._healthTries = 0; root._cpuFallback = false
+            root.killLlama()
+            root.serviceRunning = false; root.serviceBusy = false; root.serviceNote = "llama-server stopped"
+            root.refreshService()
+        }
     }
 
     // ==================================================================
@@ -1191,6 +1260,13 @@ Item {
         target: "localllm"
         function toggle(): void { root.toggle() }
         function status(): string { return root.serviceRunning ? "running" : "stopped" }
+        // service control + model lifecycle (same functions the buttons call)
+        function start(): void { root.startService() }
+        function stop(): void { root.stopService() }
+        function load(id: string): void { root.loadModel(id) }
+        function unload(): void { root.unloadModel() }
+        function backend(key: string): string { root.switchBackend(key); return root.backend }
+        function serviceNote(): string { return root.serviceNote }
     }
     function show(): void { panel.visible = true }
     function toggle(): void { panel.visible = !panel.visible }
@@ -1335,6 +1411,7 @@ Item {
             StackLayout {
                 anchors.left: side.right; anchors.right: parent.right; anchors.top: titleBar.bottom; anchors.bottom: footer.top
                 anchors.margins: 10
+                clip: true                                   // a page's overflow must not bleed into another page
                 currentIndex: panel.contentIndex
 
                 // ===== 0: Conversation =====
@@ -1494,7 +1571,7 @@ Item {
                         CcSection { title: "runner"; hint: "the local engine that serves your models"
                             CcChoice { options: [{ key: "ollama", label: "Ollama" }, { key: "llamacpp", label: "llama.cpp" },
                                                  { key: "opencode", label: "OpenCode" }]
-                                current: root.backend; onChosen: { root.backend = key; root.persist(); root.refreshService(); root.scanGGUF() } }
+                                current: root.backend; onChosen: root.switchBackend(key) }
                             CcNote { text: root.backendInfo.tagline }
                             CcRow { visible: root.backend !== "opencode"; icon: "●"; title: "Service"; sub: root.serviceRunning ? "running on 127.0.0.1:" + root.effPort : "stopped"
                                 highlight: root.serviceRunning; action: root.serviceRunning ? "Stop" : "Start"
@@ -1504,7 +1581,8 @@ Item {
                             CcNote { visible: root.backend === "opencode"; text: "OpenCode needs nothing extra: no package, no model download. Its configured providers/models are listed under Model. Its background service is discovered and started by `opencode api` itself." }
                             CcRow { icon: "↻"; title: "Health"; sub: "refresh service / version"; action: "Refresh"; onActivated: root.refreshService() }
                         }
-                        CcSection { visible: root.backend !== "opencode"; title: "install command"; hint: "install the backend with your package manager; this plugin pins no root action"
+                        CcSection { visible: root.backend !== "opencode"; title: "install command"
+                                    hint: "root via aequalyn-watchdog (nothing pinned); pkexec fallback only if the watchdog is absent; install the backend with your package manager"
                             CcNote { text: root.backend === "ollama"
                                         ? "Ollama, then press Refresh; pull a model. Start uses your systemd service if present, else an unprivileged 'ollama serve'."
                                         : "llama.cpp + a .gguf; this plugin runs llama-server itself, unprivileged." } }
