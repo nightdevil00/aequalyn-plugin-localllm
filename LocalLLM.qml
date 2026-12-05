@@ -33,7 +33,7 @@ import "root:/plugins/kit"
 import "root:/settings"
 import "root:/settings/center"
 import QtQuick.Effects
-import "../../Plugins.js" as Registry
+import "root:/Plugins.js" as Registry
 import "js/Backend.js" as BE
 import "js/ModelCatalog.js" as Catalog
 

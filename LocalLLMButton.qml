@@ -1,6 +1,6 @@
 import QtQuick
 import Quickshell
-import localllm 1.0
+import "."
 
 // Local LLM: a click toggles the real app window (FloatingWindow, like aequalynfm),
 // not a layer over your apps. Highlighted while the window is open. Hidden when
