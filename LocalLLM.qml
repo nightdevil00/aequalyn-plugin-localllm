@@ -1504,11 +1504,10 @@ Item {
                             CcNote { visible: root.backend === "opencode"; text: "OpenCode needs nothing extra: no package, no model download. Its configured providers/models are listed under Model. Its background service is discovered and started by `opencode api` itself." }
                             CcRow { icon: "↻"; title: "Health"; sub: "refresh service / version"; action: "Refresh"; onActivated: root.refreshService() }
                         }
-                        CcSection { title: "install command"; hint: "root actions are pinned in Plugins.js and approved by you"
-                            Repeater { model: root.backendInfo.installPreview
-                                delegate: CcNote { required property var modelData; font.family: Cc.mono; font.pixelSize: 9; text: modelData } }
-                            CcNote { text: root.backendInfo.rootActionId + " → aequalyn-watchdog exec-root (needsRoot gate)" }
-                        }
+                        CcSection { visible: root.backend !== "opencode"; title: "install command"; hint: "install the backend with your package manager; this plugin pins no root action"
+                            CcNote { text: root.backend === "ollama"
+                                        ? "Ollama, then press Refresh; pull a model. Start uses your systemd service if present, else an unprivileged 'ollama serve'."
+                                        : "llama.cpp + a .gguf; this plugin runs llama-server itself, unprivileged." } }
                         CcNote { visible: root.installLog !== ""; text: root.installLog.slice(-800) }
                         CcNote { visible: root.serviceNote !== ""; text: root.serviceNote }
                     }
