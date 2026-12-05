@@ -138,6 +138,13 @@ Item {
     // matching built-in) currently cannot reach any pinned action -> `onErr`. The plugin's
     // working paths are UNPRIVILEGED (ollama serve, llama-server); root-only extras
     // (systemctl start/stop ollama, package install) are attempted via `gateRun` first.
+    // a root action with visible feedback: the shell's approval window asks first
+    function gateAction(actionId) {
+        root.serviceNote = actionId + ": waiting for approval…"
+        root.gateRun(actionId,
+            function (out) { root.serviceNote = actionId + ": done " + String(out || "").slice(0, 200); root.refreshService() },
+            function (out) { root.serviceNote = actionId + ": " + String(out || "denied").slice(0, 200) })
+    }
     function gateRun(actionId, onOk, onErr) {
         cr.run(["aequalyn-watchdog", "exec-root", actionId, "--as", "localllm"], function (out, code) {
             if (code === 0) { if (onOk) onOk(out) } else if (onErr) onErr(out)
@@ -277,10 +284,37 @@ Item {
         root.refreshService()
     }
 
-    // switch backend cleanly: stop the current service + kill owned children first
+    // ==============================================================
+    //  BACKEND SWITCHING: stop EVERYTHING first, then switch.
+    //  Selecting a backend stops every OTHER backend + unloads any agent/model:
+    //   - kill our own llama-server child (llama.cpp)
+    //   - stop our own `ollama serve` child
+    //   - unload any Ollama model (keep_alive:0, no root)
+    //   - ask Ollama systemd to stop via exec-root `stop-ollama` if not the target
+    //     (best-effort; can't stop a system service unprivileged if unpinned)
+    //   - `opencode service stop` + interrupt if not the target
+    //   - clear loaded model + OpenCode session + stop streaming/health
+    //  `keep` = the backend being selected (not stopped).
+    // ==============================================================
+    function stopEverything(keep): void {
+        healthTimer.stop(); root._healthTries = 0; root._cpuFallback = false; root.serviceBusy = false
+        if (root.streaming) { root.streaming = false; root.streamed = "" }
+        // unload any loaded model first
+        if (root.backend === "ollama" && root.loadedModel) BE.unload("ollama", root.baseUrl, root.loadedModel, function () {})
+        if (root.backend === "opencode") root.ocInterrupt()
+        // kill owned children
+        root.killLlama()
+        if (serveProc.running) serveProc.running = false
+        // stop services not being selected
+        if (keep !== "ollama" && root.sysServiceActive) root.gateRun("stop-ollama", null, null)
+        if (keep !== "opencode") { cr.run(["opencode", "service", "stop"], function () {}, 20); root.ocInterrupt() }
+        // clear all loaded/agent state
+        root.loadedModel = ""; root.ocSessionId = ""; root.serviceNote = ""; root.serviceRunning = false
+        root.ggufModel = ""
+    }
     function switchBackend(key) {
         if (root.backend === key) return
-        root.stopService()                                   // uses the current backend
+        root.stopEverything(key)                              // stop everything else first
         root.backend = key
         root.loadedModel = ""; root.ocSessionId = ""; root.serviceNote = ""; root.serviceBusy = false
         root.ggufModel = ""; root._cpuFallback = false
@@ -425,9 +459,11 @@ Item {
     function loadModel(id) {
         if (root.backend === "opencode") { root.ocSessionId = ""; root.loadedModel = id; root.persist(); return }
         if (root.backend === "ollama") {
-            // only mark loaded once Ollama confirms it warmed
+            // STRICT: `loadedModel` is set ONLY when Ollama confirms it warmed (ok);
+            // never set eagerly; cleared on !ok; nothing in refreshModels can clear it.
             BE.load("ollama", root.baseUrl, id, "30m", function (ok) {
-                if (ok) { root.loadedModel = id; root.persist() } else root.serviceNote = "could not load " + id
+                if (ok) { root.loadedModel = id; root.selectedModelId = id; root.persist() }
+                else { if (root.loadedModel === id) root.loadedModel = ""; root.serviceNote = "could not load " + id; root.persist() }
                 root.refreshModels()
             })
             return
@@ -1563,6 +1599,11 @@ Item {
                                 onActivated: root.serviceRunning ? root.stopService() : root.startService() }
                             CcRow { visible: root.backend !== "opencode"; icon: "◇"; title: "Installed"; sub: root.installed ? (root.version || "yes") + (root.sysServiceActive ? " · systemd active" : "") : "not installed"
                                 highlight: root.installed; action: "Install"; onActivated: root.installBackend() }
+                            // systemd enable/disable (root only via aequalyn-watchdog exec-root; the approval window asks)
+                            CcRow { visible: root.backend === "ollama"; icon: "⏻"; title: "At boot"; sub: "systemd enable / disable ollama"
+                                action: "Enable"; onActivated: root.gateAction("enable-ollama") }
+                            CcRow { visible: root.backend === "ollama"; icon: "⏼"; title: "At boot"; sub: "turn ollama off at boot"
+                                action: "Disable"; onActivated: root.gateAction("disable-ollama") }
                             CcNote { visible: root.backend === "opencode"; text: "OpenCode needs nothing extra: no package, no model download. Its configured providers/models are listed under Model. Its background service is discovered and started by `opencode api` itself." }
                             CcRow { icon: "↻"; title: "Health"; sub: "refresh service / version"; action: "Refresh"; onActivated: root.refreshService() }
                         }
