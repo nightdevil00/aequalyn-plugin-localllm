@@ -65,9 +65,11 @@ function getJson(url, cb, timeoutMs) {
 }
 
 // health: cb(bool). ollama -> /api/version; llama.cpp -> /health (200).
+// llama.cpp gets longer: a server in idle sleep (--sleep-idle-seconds) needs
+// a few seconds to wake and reload before it answers.
 function health(backend, base, cb) {
     var d = DEFAULTS[backend];
-    return http("GET", base + d.healthPath, null, function (ok) { cb(ok); }, 4000);
+    return http("GET", base + d.healthPath, null, function (ok) { cb(ok); }, backend === "llamacpp" ? 12000 : 4000);
 }
 
 // ---------------------------------------------------------------------------

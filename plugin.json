@@ -6,7 +6,7 @@
   "group": "background",
   "keys": "Super + Shift + A",
   "about": "GUI chat for local Ollama / llama.cpp / OpenCode models with granted-file context. Runs boxed, behind its wall.",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "repo": "https://github.com/nightdevil00/aequalyn-plugin-localllm",
   "widget": "LocalLLMButton.qml",
   "slot": {

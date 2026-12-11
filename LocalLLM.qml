@@ -434,13 +434,14 @@ Item {
         var hwDir = root.hardware.modelsDir || (root.home + "/.local/share/aequalyn/localllm/models")
         // match *.gguf OR any file whose first 4 bytes are 'GGUF' (e.g. Ollama blobs); skip mmproj projectors
         var script =
-            'scan() { d="$1"; [ -d "$d" ] || return; find "$d" \( -type f -o -type l \) 2>/dev/null | while IFS= read -r f; do ' +
+            'scan() { d="$1"; [ -d "$d" ] || return; find "$d" \\( -type f -o -type l \\) 2>/dev/null | while IFS= read -r f; do ' +
             'case "$f" in *mmproj*|*projector*) continue;; esac; ' +
             'n=$(basename "$f"); case "$n" in *.gguf|*.GGUF) echo "$f"; continue;; esac; ' +
             'if [ "$(head -c4 "$f" 2>/dev/null)" = "GGUF" ]; then echo "$f"; fi; done; }; ' +
             '{ scan "$1"; scan "$2"; scan "$3"; } | sort -u | head -n 50'
         var ollamaBlobs = root.home + "/.ollama/models/blobs"
-        cr.run(["sh", "-c", script, "sh", dir, hwDir, ollamaBlobs], function (out) {
+        cr.run(["sh", "-c", script, "sh", dir, hwDir, ollamaBlobs], function (out, code) {
+            if (code !== 0) return   // never let a failed scan's stderr become "model names"
             var files = out.split("\n").filter(function (s) { return s.trim() !== "" })
             if (files.length > 0 && !root.ggufModel) root.ggufModel = files[0]
             if (root.backend === "llamacpp")
