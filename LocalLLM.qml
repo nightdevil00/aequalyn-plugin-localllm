@@ -170,11 +170,19 @@ Item {
             function (out) { root.serviceNote = actionId + ": done " + String(out || "").slice(0, 200); root.refreshService() },
             function (out) { root.serviceNote = actionId + ": " + String(out || "denied").slice(0, 200) })
     }
+    // Behind the wall there is no ~/.local/bin and no aequalyn-watchdog on PATH
+    // (it lives in the shell config's tools/, and as a ~/.local/bin symlink on the
+    // host). The host sets QS_CONFIG_PATH to the running shell's config, which the
+    // wall binds read-only at the same path — so call the watchdog from there.
+    function watchdogPath() {
+        var cfg = Quickshell.env("QS_CONFIG_PATH") || ""
+        return cfg !== "" ? cfg + "/tools/watchdog/aequalyn-watchdog" : "aequalyn-watchdog"
+    }
     function gateRun(actionId, onOk, onErr) {
         // The window may wait out its own timeout (120s by default) and the pinned
         // command itself (a package install) may then run for minutes: the watchdog
         // client is allowed up to ~780s, so don't cut it off at 180s mid-install.
-        cr.run(["aequalyn-watchdog", "exec-root", actionId, "--as", "localllm"], function (out, code) {
+        cr.run([root.watchdogPath(), "exec-root", actionId, "--as", "localllm"], function (out, code) {
             if (code === 0) { if (onOk) onOk(out) } else if (onErr) onErr(out)
         }, 900)
     }
@@ -211,11 +219,15 @@ Item {
         if (root.serviceBusy) return
         root.serviceBusy = true; root.serviceNote = "starting…"
         if (root.backend === "opencode") {
-            // OpenCode manages its own service; ask it to start, then poll
-            cr.run(["opencode", "service", "start"], function () {
-                cr.run(["opencode", "service", "status"], function (out) { root.serviceNote = "OpenCode service " + (out.trim() || "unknown"); root.installLog = out })
-                root.pollHealth()
-            }, 30)
+            // OpenCode manages its own service. If one already answers (started
+            // by an earlier Start in this same run), don't start another.
+            cr.run(["opencode", "api", "get", "/api/info"], function (out, code) {
+                if (code === 0) { root.pollHealth(); return }
+                cr.run(["opencode", "service", "start"], function () {
+                    cr.run(["opencode", "service", "status"], function (out2) { root.serviceNote = "OpenCode service " + (out2.trim() || "unknown"); root.installLog = out2 })
+                    root.pollHealth()
+                }, 30)
+            }, 15)
             return
         }
         if (root.backend === "ollama") {
@@ -235,6 +247,13 @@ Item {
     property string ggufModel: ""          // path to a .gguf for llama.cpp (what to ask the host's server for)
 
     property int _healthTries: 0
+    // One probe at a time: a health check can take seconds (the opencode CLI
+    // starting, a sleeping llama.cpp waking) and the 600ms timer must not
+    // stack up concurrent copies of it inside the wall's RAM budget.
+    property bool _healthBusy: false
+    property double _lastRefreshAt: 0
+    property bool _ocPollBusy: false
+    property bool _ocFormBusy: false
     function pollHealth() {
         root._healthTries = 0
         healthTimer.start()
@@ -242,13 +261,17 @@ Item {
     Timer {
         id: healthTimer; interval: 600; repeat: true
         onTriggered: {
+            if (root._healthBusy) return
+            root._healthBusy = true
             if (root.backend === "opencode") {
                 cr.run(["opencode", "api", "get", "/api/info"], function (o, code) {
+                    root._healthBusy = false
                     if (code === 0) { healthTimer.stop(); root.serviceBusy = false; root.serviceNote = ""; root.refreshService() }
                     else if (++root._healthTries > 20) { healthTimer.stop(); root.serviceBusy = false; root.serviceNote = "OpenCode service unavailable" }
                 }); return
             }
             BE.health(root.backend, root.baseUrl, function (ok) {
+                root._healthBusy = false
                 if (ok) { healthTimer.stop(); root.serviceBusy = false; root.serviceNote = ""; root.refreshService() }
                 else if (++root._healthTries > 48) {
                     healthTimer.stop(); root.serviceBusy = false
@@ -312,6 +335,9 @@ Item {
 
     // ----- service + model refresh (real) -----
     function refreshService() {
+        var now = Date.now()
+        if (now - root._lastRefreshAt < 3500) return   // coalesce into one round of probes
+        root._lastRefreshAt = now
         // installed?
         cr.run(["sh", "-c", "command -v " + root.backendInfo.binary], function (out, code) {
             root.installed = (code === 0 && out.trim() !== "")
@@ -1135,9 +1161,10 @@ Item {
                }, 60)
     }
     function ocCheckQuestions() {
-        if (root.ocSessionId === "") return
+        if (root.ocSessionId === "" || root._ocFormBusy) return
+        root._ocFormBusy = true
         cr.run(["opencode", "api", "get", "/api/session/" + root.ocSessionId + "/form"], function (out, code) {
-            if (code !== 0) return
+            if (code !== 0) { root._ocFormBusy = false; return }
             var fs = BE.ocForms(out)
             if (fs.length > 0) {
                 var f = fs[0]
@@ -1148,10 +1175,12 @@ Item {
                     root.ocAnswers = a
                     root.logThought("question", f.title)
                 }
+                root._ocFormBusy = false
                 return
             }
             if (root.ocPending && root.ocPending.kind === "form") root.ocPending = null
             cr.run(["opencode", "api", "get", "/api/session/" + root.ocSessionId + "/permission"], function (po, pc) {
+                root._ocFormBusy = false
                 if (pc !== 0) return
                 var ps = BE.ocPermissions(po)
                 if (ps.length > 0) {
@@ -1195,8 +1224,11 @@ Item {
     }
     function ocPoll() {
         if (root.ocSessionId === "") { ocTimer.stop(); return }
+        if (root._ocPollBusy) return   // one CLI call at a time (see _healthBusy)
+        root._ocPollBusy = true
         root.ocCheckQuestions()
         cr.run(["opencode", "api", "get", "/api/session/" + root.ocSessionId + "/message?limit=200"], function (out, code) {
+            root._ocPollBusy = false
             if (code !== 0) { ocTimer.stop(); root.finishError("OpenCode read failed: " + String(out || "").slice(0, 200)); return }
             var r = BE.ocMessages(out, root._ocAfterId)
             if (r.text) root.streamingText = r.text

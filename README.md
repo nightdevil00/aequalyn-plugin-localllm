@@ -27,7 +27,13 @@ server inside its wall. Install a backend yourself with your package manager
   a user service with your model, flags and context), then Load the model it
   serves. Starting, stopping and restarting that server is yours to do.
 - **OpenCode** — nothing extra; its service and your configured
-  providers/models are used as OpenCode itself manages them.
+  providers/models are used as OpenCode itself manages them. The service
+  runs inside this plugin's wall (the service plus its CLI calls peak well
+  past the default 512MB), so raise the plugin's RAM budget or the watchdog
+  will restart it when the service starts: in
+  `~/.config/aequalyn/watchdog.json` put
+  `{"pluginRamMbById": {"localllm": 2048}}` and restart the supervisor
+  (`aequalyn-watchdog stop && aequalyn-watchdog start`).
 
 The only root actions this plugin declares are installing Ollama/llama.cpp
 and starting, stopping, enabling or disabling the Ollama systemd service;
