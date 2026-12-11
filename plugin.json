@@ -6,7 +6,7 @@
   "group": "key",
   "keys": "Super + Shift + A",
   "about": "GUI chat for local Ollama / llama.cpp / OpenCode models with granted-file context.",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "repo": "https://github.com/nightdevil00/aequalyn-plugin-localllm",
   "widget": "LocalLLMButton.qml",
   "needsRoot": [
@@ -30,17 +30,6 @@
         "-S",
         "--noconfirm",
         "llama-cpp"
-      ]
-    },
-    {
-      "id": "install-opencode",
-      "label": "Install OpenCode",
-      "about": "Install opencode via npm",
-      "command": [
-        "/usr/bin/npm",
-        "i",
-        "-g",
-        "opencode-ai"
       ]
     },
     {

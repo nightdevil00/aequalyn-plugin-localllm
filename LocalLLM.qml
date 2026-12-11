@@ -132,12 +132,12 @@ Item {
     // `aequalyn-watchdog exec-root <id> --as <id>` runs a PINNED argv declared in `needsRoot`;
     // the shell shows the escalation window; password on stdin, never in argv. NO direct
     // privilege escalation from plugin QML (Aequalyn forbids + would kill; market rejects).
-    // NOTE on this shell, `aequalyn-watchdog` `handle_exec_root` reaches a pinned `needsRoot`
-    // action only for a sandboxed `kind=plugin` caller OR an in-process built-in named in
-    // `Plugins.js`; my `localllm` (in-process `kind=shell`, no `needsRoot`, `--as` has no
-    // matching built-in) currently cannot reach any pinned action -> `onErr`. The plugin's
-    // working paths are UNPRIVILEGED (ollama serve, llama-server); root-only extras
-    // (systemctl start/stop ollama, package install) are attempted via `gateRun` first.
+    // The watchdog accepts this caller: an in-process Store plugin names itself with
+    // `--as localllm`, and `root_actions_of()` reads the pinned actions from this
+    // plugin's plugin.json first (then Plugins.js for built-ins). The approval window
+    // names the plugin, the action and the exact command; a denial or an unavailable
+    // gate lands in `onErr`, and the callers below fall back to the UNPRIVILEGED paths
+    // (`ollama serve`, our own llama-server). No root is ever reached any other way.
     // a root action with visible feedback: the shell's approval window asks first
     function gateAction(actionId) {
         root.serviceNote = actionId + ": waiting for approval…"
@@ -146,9 +146,12 @@ Item {
             function (out) { root.serviceNote = actionId + ": " + String(out || "denied").slice(0, 200) })
     }
     function gateRun(actionId, onOk, onErr) {
+        // The window may wait out its own timeout (120s by default) and the pinned
+        // command itself (a package install) may then run for minutes: the watchdog
+        // client is allowed up to ~780s, so don't cut it off at 180s mid-install.
         cr.run(["aequalyn-watchdog", "exec-root", actionId, "--as", "localllm"], function (out, code) {
             if (code === 0) { if (onOk) onOk(out) } else if (onErr) onErr(out)
-        }, 180)
+        }, 900)
     }
 
     // ----- install (real; needsRoot gate; see registration/) -----
@@ -210,10 +213,27 @@ Item {
     Process { id: serveProc; onRunningChanged: root.refreshService() }
 
     function spawnLlamaServer(forceCpu) {
-        root.killLlama()
         var model = root.ggufModel
         if (!model) { root.serviceNote = "no .gguf model selected"; root.serviceBusy = false; return }
-        var ngl = (forceCpu === true) ? 0 : root.nglGuess()
+        // a llama-server systemd user service (Vulkan, big context) serves the model:
+        // start it instead of spawning a second server on the same port
+        if (forceCpu !== true) {
+            cr.run(["systemctl", "--user", "cat", "llama-server.service"], function (out, code) {
+                if (code === 0) {
+                    root._stoppingLlama = false; root.serviceBusy = true
+                    cr.run(["systemctl", "--user", "start", "llama-server.service"], function () { root.serviceBusy = false })
+                } else {
+                    root.killLlama()
+                    llamaProc.command = ["llama-server", "-m", model, "--host", "127.0.0.1", "--port", String(root.effPort),
+                                         "-ngl", String(root.nglGuess()), "-c", String(root.ctxSize), "--alias", "local"]
+                    llamaProc.running = true
+                    root._stoppingLlama = false; root.serviceBusy = false
+                }
+            })
+            return
+        }
+        root.killLlama()
+        var ngl = 0
         llamaProc.command = ["llama-server", "-m", model, "--host", "127.0.0.1", "--port", String(root.effPort),
                              "-ngl", String(ngl), "-c", String(root.ctxSize), "--alias", "local"]
         llamaProc.running = true
@@ -223,12 +243,14 @@ Item {
         stderr: StdioCollector { id: llamaErr }
         onExited: function (code) { var intentional = root._stoppingLlama === true; root._stoppingLlama = false; if (code !== 0 && !intentional) { root.serviceNote = "llama-server exited " + code + ": " + String(llamaErr.text || "").trim().split("\n").slice(-2).join(" "); root.serviceBusy = false; root.serviceRunning = false } } }
     // hard-stop our own llama-server (child only; never Ollama's inner /usr/lib/ollama server)
+    // a llama-server systemd user service is stopped instead: it holds the model in RAM
     function killLlama() {
         root._stoppingLlama = true
         var pid = 0
         try { pid = Number(llamaProc.processId) || 0 } catch (e) { pid = 0 }
         try { llamaProc.running = false } catch (e) {}
         if (pid > 0) cr.run(["kill", "-TERM", String(pid)], function () {})
+        else cr.run(["systemctl", "--user", "stop", "llama-server.service"], function () {})
     }
     property bool _stoppingLlama: false
     property string ggufModel: ""          // path to a .gguf for llama.cpp
@@ -347,7 +369,10 @@ Item {
             if (ok) root.refreshModels()
         })
     }
-    Timer { interval: 4000; repeat: true; running: true; triggeredOnStart: true; onTriggered: root.refreshService() }
+    // Quiet when idle (PLUGINS.md): the 4s service refresh (a few short processes)
+    // runs only while the window is open. Opening it refreshes at once (see
+    // panel.onVisibleChanged), and start/stop/load refresh through their own paths.
+    Timer { interval: 4000; repeat: true; running: panel.visible; triggeredOnStart: true; onTriggered: root.refreshService() }
 
     // ==================================================================
     //  HARDWARE (real scan)
@@ -439,16 +464,17 @@ Item {
 
     // local .gguf scan for llama.cpp
     function scanGGUF() {
-        var dir = root.hardware.modelsDir || (root.home + "/.local/share/aequalyn/localllm/models")
+        var dir = root.home + "/models"
+        var hwDir = root.hardware.modelsDir || (root.home + "/.local/share/aequalyn/localllm/models")
         // match *.gguf OR any file whose first 4 bytes are 'GGUF' (e.g. Ollama blobs); skip mmproj projectors
         var script =
-            'scan() { d="$1"; [ -d "$d" ] || return; find "$d" -type f 2>/dev/null | while IFS= read -r f; do ' +
+            'scan() { d="$1"; [ -d "$d" ] || return; find "$d" \( -type f -o -type l \) 2>/dev/null | while IFS= read -r f; do ' +
             'case "$f" in *mmproj*|*projector*) continue;; esac; ' +
             'n=$(basename "$f"); case "$n" in *.gguf|*.GGUF) echo "$f"; continue;; esac; ' +
             'if [ "$(head -c4 "$f" 2>/dev/null)" = "GGUF" ]; then echo "$f"; fi; done; }; ' +
-            '{ scan "$1"; scan "$2"; } | sort -u | head -n 50'
+            '{ scan "$1"; scan "$2"; scan "$3"; } | sort -u | head -n 50'
         var ollamaBlobs = root.home + "/.ollama/models/blobs"
-        cr.run(["sh", "-c", script, "sh", dir, ollamaBlobs], function (out) {
+        cr.run(["sh", "-c", script, "sh", dir, hwDir, ollamaBlobs], function (out) {
             var files = out.split("\n").filter(function (s) { return s.trim() !== "" })
             if (files.length > 0 && !root.ggufModel) root.ggufModel = files[0]
             if (root.backend === "llamacpp")
@@ -794,9 +820,14 @@ Item {
         if (BE.isSensitive(path)) { done(root.toolResult("error: sensitive path refused")); return }
 
         // ---------------- OS / DESKTOP tools ----------------
-        if (root.actionMode === "off") { done(root.toolResult("error: OS tools are off")); return }
-        if (root.osReadTools[tc.name]) { root.runOsTool(tc, done); return }
+        // actionMode gates only these; the file tools below are governed by
+        // accessScope/editMode, so file access still works with OS tools off.
+        if (root.osReadTools[tc.name]) {
+            if (root.actionMode === "off") { done(root.toolResult("error: OS tools are off")); return }
+            root.runOsTool(tc, done); return
+        }
         if (root.osActionTools[tc.name]) {
+            if (root.actionMode === "off") { done(root.toolResult("error: OS tools are off")); return }
             var desc = root.actionDescription(tc)
             var detail = root.actionDetail(tc)
             function doAction() { root.runOsAction(tc, done) }
@@ -1096,7 +1127,7 @@ Item {
         function afterSession(sid) {
             root.ocSessionId = sid
             // baseline: ignore every older assistant message (incl. any greeting)
-            cr.run(["opencode", "api", "get", "/api/session/" + sid + "/message"], function (mout) {
+            cr.run(["opencode", "api", "get", "/api/session/" + sid + "/message?limit=200"], function (mout) {
                 root._ocAfterId = BE.ocLastMessageId(mout)
                 cr.run(["opencode", "api", "post", "/api/session/" + sid + "/prompt", "--data",
                         JSON.stringify({ text: text })], function (out, code) {
@@ -1177,7 +1208,7 @@ Item {
     function ocPoll() {
         if (root.ocSessionId === "") { ocTimer.stop(); return }
         root.ocCheckQuestions()
-        cr.run(["opencode", "api", "get", "/api/session/" + root.ocSessionId + "/message"], function (out, code) {
+        cr.run(["opencode", "api", "get", "/api/session/" + root.ocSessionId + "/message?limit=200"], function (out, code) {
             if (code !== 0) { ocTimer.stop(); root.finishError("OpenCode read failed: " + String(out || "").slice(0, 200)); return }
             var r = BE.ocMessages(out, root._ocAfterId)
             if (r.text) root.streamingText = r.text
@@ -1301,6 +1332,7 @@ Item {
         id: panel
         title: "Local LLM"
         visible: false
+        onVisibleChanged: if (visible) root.refreshService()
         implicitWidth: 1320
         implicitHeight: 860
         color: root.c_bg

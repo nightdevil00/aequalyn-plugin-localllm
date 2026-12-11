@@ -593,10 +593,13 @@ function ocMessages(text, afterId) {
     var res = { text: "", thinking: "", tools: [], done: false };
     try {
         var arr = JSON.parse(text || "{}").data || [];
-        var end = arr.length;
+        var end = arr.length, foundAfter = !afterId;
         if (afterId) {
-            for (var k = 0; k < arr.length; k++) if (arr[k].id === afterId) { end = k; break }
+            for (var k = 0; k < arr.length; k++) if (arr[k].id === afterId) { end = k; foundAfter = true; break }
         }
+        // Baseline aged out of this page (very long session): nothing here is
+        // provably this turn's, so report nothing yet instead of replaying history.
+        if (!foundAfter) return res;
         var fresh = arr.slice(0, end);           // newer than the baseline
         // `idle` at the head of the fresh slice means this turn finished
         for (var d = 0; d < fresh.length; d++) if (fresh[d].type === "idle") res.done = true;

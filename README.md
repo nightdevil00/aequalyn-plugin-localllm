@@ -7,13 +7,20 @@ git tools use the network only when you ask for them.
 ## Before you start
 
 Install and start a backend yourself with your package manager (or use
-OpenCode, which needs no extra service). This plugin does not install packages,
-edit Hyprland's config or write outside its own state folder.
+OpenCode, which needs no extra service). The only root actions this plugin
+declares are installing Ollama/llama.cpp and starting, stopping, enabling or
+disabling the Ollama systemd service; each runs only after you approve it in
+Aequalyn's root-gate window, which names the exact command. File editing
+(when enabled) writes only inside folders you grant, backing up first.
 
 - `Super + Shift + A` — toggle the window
 - bar robot icon — toggle the window
 - `qs ipc call localllm toggle` — toggle
 - `qs ipc call localllm status` — `running` / `stopped`
+
+`Super + Shift + A` is the suggested binding, not one a Store plugin can set
+itself: bind `qs ipc call localllm toggle` in your compositor's config
+(Hyprland: `keybinds.lua` or `user.lua`; niri: `user-keys.kdl`) if you want it.
 
 ## What it does
 

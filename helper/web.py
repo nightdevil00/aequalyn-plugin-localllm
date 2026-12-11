@@ -11,9 +11,11 @@ Only http(s) URLs are fetched. Timeouts + byte caps. Nothing is written.
 The LLM still runs locally; these tools deliberately use the network ON REQUEST.
 """
 import html
+import ipaddress
 import json
 import os
 import re
+import socket
 import sys
 import urllib.parse
 import urllib.request
@@ -23,11 +25,44 @@ import xml.etree.ElementTree as ET
 UA = "Mozilla/5.0 (compatible; AequalynLocalLLM/1.0; +local)"
 
 
+def _public_url(url):
+    """Refuse anything that is not a public internet host.
+
+    The model invokes these tools, and read tools need no confirmation, so a
+    URL must never reach this machine's own services (loopback, LAN, link-local
+    or reserved addresses) or a name resolving to one. Redirects are re-checked
+    by _GuardedRedirect below.
+    """
+    parts = urllib.parse.urlsplit(url)
+    host = (parts.hostname or "").lower()
+    if not host or host == "localhost" or host.endswith(".local"):
+        raise ValueError("refused non-public host: " + host)
+    try:
+        infos = socket.getaddrinfo(host, parts.port or (443 if parts.scheme == "https" else 80),
+                                   proto=socket.IPPROTO_TCP)
+    except OSError:
+        raise ValueError("cannot resolve host: " + host)
+    for info in infos:
+        ip = ipaddress.ip_address(info[4][0])
+        if (ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved
+                or ip.is_multicast or ip.is_unspecified):
+            raise ValueError("refused non-public address for host: " + host)
+    return url
+
+
+class _GuardedRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        _public_url(newurl)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
 def get(url, timeout=15, maxbytes=800000):
     if not re.match(r"^https?://", url, re.I):
         raise ValueError("only http(s) URLs are allowed")
+    _public_url(url)
     req = urllib.request.Request(url, headers={"User-Agent": UA, "Accept-Language": "en,ro;q=0.8"})
-    with urllib.request.urlopen(req, timeout=timeout) as r:
+    opener = urllib.request.build_opener(_GuardedRedirect())
+    with opener.open(req, timeout=timeout) as r:
         data = r.read(maxbytes)
         ctype = r.headers.get("Content-Type", "")
     charset = re.search(r"charset=([\w-]+)", ctype)
