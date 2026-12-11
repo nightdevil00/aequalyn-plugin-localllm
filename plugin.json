@@ -6,7 +6,7 @@
   "group": "background",
   "keys": "Super + Shift + A",
   "about": "GUI chat for local Ollama / llama.cpp / OpenCode models with granted-file context. Runs boxed, behind its wall.",
-  "version": "1.1.4",
+  "version": "1.2.0",
   "repo": "https://github.com/nightdevil00/aequalyn-plugin-localllm",
   "widget": "LocalLLMButton.qml",
   "slot": {
@@ -85,6 +85,26 @@
         "/usr/bin/systemctl",
         "disable",
         "ollama"
+      ]
+    },
+    {
+      "id": "start-llamacpp-user",
+      "label": "Start llama-server (user service)",
+      "about": "Starts your llama-server user service (systemctl --user start llama-server.service) running as the user who invoked the gate",
+      "command": [
+        "/bin/sh",
+        "-c",
+        "u=${SUDO_USER:-$(id -un)}; exec runuser -u \"$u\" -- env HOME=$(getent passwd \"$u\" | cut -d: -f6) XDG_RUNTIME_DIR=/run/user/$(id -u \"$u\") systemctl --user start llama-server.service"
+      ]
+    },
+    {
+      "id": "stop-llamacpp-user",
+      "label": "Stop llama-server (user service)",
+      "about": "Stops your llama-server user service (systemctl --user stop llama-server.service) running as the user who invoked the gate",
+      "command": [
+        "/bin/sh",
+        "-c",
+        "u=${SUDO_USER:-$(id -un)}; exec runuser -u \"$u\" -- env HOME=$(getent passwd \"$u\" | cut -d: -f6) XDG_RUNTIME_DIR=/run/user/$(id -u \"$u\") systemctl --user stop llama-server.service"
       ]
     }
   ]

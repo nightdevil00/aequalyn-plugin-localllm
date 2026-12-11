@@ -210,11 +210,11 @@ Item {
 
     // ----- service start/stop -----
     // Boxed: model servers belong to the host machine, never to this process.
-    // Ollama's system service is started/stopped through the root gate (the
-    // supervisor runs it outside the wall); llama.cpp is whatever server the
-    // user already runs (its start/stop is theirs: this wall has no session
-    // bus to drive a user service, and a model loaded in here would blow the
-    // wall's RAM/CPU budget); OpenCode manages its own service process.
+    // Ollama's and llama.cpp's system services are started/stopped through the
+    // root gate (the supervisor runs them outside the wall, so their RAM is
+    // never this plugin's budget problem); a llama.cpp server the user already
+    // runs (e.g. a user service) is detected as-is and left alone. OpenCode
+    // manages its own service process.
     function startService() {
         if (root.serviceBusy) return
         root.serviceBusy = true; root.serviceNote = "starting…"
@@ -240,9 +240,16 @@ Item {
             })
             return
         }
-        // llama.cpp: connect to the server already running on this machine
-        root.serviceNote = "looking for your llama-server on 127.0.0.1:" + root.effPort + "…"
-        root.pollHealth()
+        // llama.cpp: if a server already answers, just use it. Otherwise ask
+        // the root gate to start the user's own llama-server user service
+        // (running as them — the gate action derives the user from the
+        // invoking session), then poll until it serves.
+        BE.health("llamacpp", root.baseUrl, function (ok) {
+            if (ok) { root.serviceBusy = false; root.serviceNote = ""; root.refreshService(); return }
+            root.gateRun("start-llamacpp-user",
+                function () { root.pollHealth() },
+                function (out) { root.serviceBusy = false; root.serviceNote = "llama-server not started (root gate: " + String(out || "denied").slice(0, 160) + "). If you have no llama-server user service, create one (systemctl --user edit llama-server.service) or start any llama-server on 127.0.0.1:" + root.effPort + ", then press Start again."; root.refreshService() })
+        })
     }
     property string ggufModel: ""          // path to a .gguf for llama.cpp (what to ask the host's server for)
 
@@ -298,7 +305,10 @@ Item {
                 function () { root.serviceNote = "Ollama stopped" },
                 function (out) { root.serviceNote = "Ollama was not stopped (root gate: " + String(out || "denied").slice(0, 160) + ")" })
         } else if (root.backend === "llamacpp") {
-            root.serviceNote = "your llama-server keeps running — it is managed outside this plugin"
+            // stop the user's own llama-server user service through the gate
+            root.gateRun("stop-llamacpp-user",
+                function () { root.serviceNote = "llama-server stopped (user service)" },
+                function (out) { root.serviceNote = "llama-server not stopped (root gate: " + String(out || "denied").slice(0, 160) + "). A server running any other way is unaffected either way." })
         }
         root.serviceRunning = false; root.serviceBusy = false; root.loadedModel = ""
         root._healthTries = 0
@@ -494,7 +504,7 @@ Item {
             if (!err && list.some(function (m) { return m.id === id })) {
                 root.loadedModel = id; root.selectedModelId = id; root.persist(); root.serviceNote = ""
             } else {
-                root.serviceNote = "your llama-server is not serving " + id + " — start it with that .gguf on this machine, then Load again"
+                root.serviceNote = "your llama-server is not serving " + id + " — point its ExecStart -m at that GGUF (for a model Ollama downloaded, link its blob into ~/models and use that path), then Load again"
                 root.refreshService()
             }
         })
@@ -1659,7 +1669,7 @@ Item {
                                     hint: "root via aequalyn-watchdog (needsRoot pinned); install the backend with your package manager"
                             CcNote { text: root.backend === "ollama"
                                         ? "Ollama, then press Refresh; pull a model. Start asks the root gate to start this machine's ollama service."
-                                        : "llama.cpp: this plugin connects to a llama-server you run yourself on 127.0.0.1 (with your flags, context and model) — it never starts one inside its wall." } }
+                                        : "llama.cpp: Start asks the root gate to start your llama-server user service, serving the model in its ExecStart. Already running your own server? Start connects to it instead." } }
                         CcNote { visible: root.installLog !== ""; text: root.installLog.slice(-800) }
                         CcNote { visible: root.serviceNote !== ""; text: root.serviceNote }
                     }
@@ -1733,7 +1743,7 @@ Item {
                             CcRow { icon: "📄"; title: "Model to ask for"; sub: root.ggufModel || "none picked yet" }
                             CcRow { icon: "↻"; title: "Scan models"; sub: "local .gguf + Ollama GGUF blobs"; action: "Scan"; onActivated: root.scanGGUF() }
                         }
-                        CcNote { visible: root.backend === "llamacpp"; text: "This plugin connects to a llama-server you already run on 127.0.0.1 (for example your llama-server user service, with its own flags and context). Load picks a model your server actually serves; starting or restarting that server is yours to do on the machine." }
+                        CcNote { visible: root.backend === "llamacpp"; text: "Start asks the root gate to start your llama-server user service (systemctl --user start llama-server.service, run as you). It serves the model in its ExecStart — point -m at the GGUF you want (for a model Ollama downloaded, link its blob into ~/models and use that path). Already running a server? Start finds and uses it instead, and Load picks from what it serves." }
                     }
                 }
 

@@ -23,9 +23,13 @@ server inside its wall. Install a backend yourself with your package manager
   this machine's `ollama` systemd service (the gate window names the exact
   command, and nothing runs as root until you approve it), or start it
   yourself with `systemctl start ollama`.
-- **llama.cpp** — run your own `llama-server` on `127.0.0.1:8080` (for example
-  a user service with your model, flags and context), then Load the model it
-  serves. Starting, stopping and restarting that server is yours to do.
+- **llama.cpp** — Start in the window asks the root gate to start your
+  `llama-server` user service (`systemctl --user start llama-server.service`,
+  run as you). It serves the model in its ExecStart — point `-m` at the
+  GGUF you want (for a model Ollama downloaded, link its blob into
+  `~/models` and point `-m` there). Already running your own llama-server?
+  Start connects to it on 127.0.0.1:8080 instead, and Stop only stops the
+  user service.
 - **OpenCode** — nothing extra; its service and your configured
   providers/models are used as OpenCode itself manages them. The service
   runs inside this plugin's wall (the service plus its CLI calls peak well
@@ -35,9 +39,10 @@ server inside its wall. Install a backend yourself with your package manager
   `{"pluginRamMbById": {"localllm": 2048}}` and restart the supervisor
   (`aequalyn-watchdog stop && aequalyn-watchdog start`).
 
-The only root actions this plugin declares are installing Ollama/llama.cpp
-and starting, stopping, enabling or disabling the Ollama systemd service;
-each runs only after you approve it in the root-gate window. File editing
+The only root actions this plugin declares are installing Ollama/llama.cpp,
+starting/stopping/enabling/disabling the Ollama systemd service, and
+starting/stopping your llama-server user service; each runs only after
+you approve it in the root-gate window. File editing
 (when enabled) writes only inside folders you grant that the wall also lets
 it change, with a backup first.
 
