@@ -2,9 +2,10 @@ import QtQuick
 import Quickshell
 import "."
 
-// Local LLM: a click toggles the real app window (FloatingWindow, like aequalynfm),
-// not a layer over your apps. Highlighted while the window is open. Hidden when
-// the `localllm` plugin is off (Widgets.js `plugins`).
+// Local LLM's bar widget, drawn by the plugin's own walled process over the slot
+// the bar keeps for it (boxed: plugin.json "widget" + "slot"). A click calls the
+// main file's toggle() through the bar (aequalyn-watchdog plugin-call does the
+// same for a keybind); highlighted while the chat window is open.
 Rectangle {
     required property var bar
     property color ink: "transparent"
@@ -16,8 +17,8 @@ Rectangle {
     readonly property var svc: LocalLLMH.svc
     readonly property bool active: !!svc && !!svc.panel && svc.panel.visible === true
 
-    height: 24
-    width: 26
+    width: bar.vertical ? 24 : 26
+    height: bar.vertical ? 26 : 24
     radius: 12
     color: hover.containsMouse || active ? bar.theme.bgSelected : bar.chipColor
 
@@ -33,6 +34,6 @@ Rectangle {
         anchors.fill: parent
         hoverEnabled: true
         cursorShape: Qt.PointingHandCursor
-        onClicked: { if (llmButton.svc && llmButton.svc.toggle) llmButton.svc.toggle() }
+        onClicked: llmButton.bar.call("toggle")
     }
 }

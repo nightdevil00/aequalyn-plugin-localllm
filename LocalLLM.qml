@@ -5,8 +5,12 @@
 //
 //   1. INSTALL a backend      Ollama | llama.cpp; OpenCode needs none (root ONLY via the
 //                              Aequalyn needsRoot gate: aequalyn-watchdog exec-root)
-//   2. START the service      ollama serve / llama-server  (systemd gate OR a
-//                              user-mode child process we own + health polling)
+//   2. START the service      this plugin runs BOXED (group "background") behind the
+//                              watchdog's wall, so inference servers are the host's:
+//                              Ollama's system service via the root gate, a llama.cpp
+//                              server the user already runs, OpenCode's own service.
+//                              The plugin never spawns a model server inside its wall
+//                              (the wall's RAM/CPU budget is for the chat, not a model).
 //   3. SCAN hardware          real CPU / RAM / GPU VRAM / disk -> model tier
 //   4. DOWNLOAD + LOAD a model  real Ollama /api/pull (NDJSON), local GGUF files;
 //                              real fit check + quantization; keep_alive load/unload
@@ -26,7 +30,6 @@ import QtQuick
 import QtQuick.Controls
 import QtQuick.Window
 import QtQuick.Layouts
-import QtQuick.Dialogs
 import Quickshell
 import Quickshell.Io
 import "root:/plugins/kit"
@@ -40,6 +43,12 @@ import "js/ModelCatalog.js" as Catalog
 Item {
     id: root
     property var theme: null
+
+    // Boxed: the watchdog host runs this plugin in its own process behind its wall
+    // (QS_APP_ID=org.aequalyn.sandbox.localllm there). A few host-side things are
+    // impossible from inside the wall (launching apps, changing settings, asking
+    // the user's systemd-user session); those paths say so instead of failing oddly.
+    readonly property bool sandboxed: String(Quickshell.env("QS_APP_ID") || "").indexOf(".sandbox.") >= 0
 
     // Loopback HTTP through our own bin/ helper (no in-QML HTTP client).
     Net { id: net }
@@ -68,6 +77,21 @@ Item {
     readonly property string home: Quickshell.env("HOME") || ""
     readonly property string baseUrl: BE.baseUrl(root.backend, root.port)
 
+    // The folders plugin.json's needs.files lets this plugin see through the wall
+    // (kept in step with the manifest by hand). Outside them there is simply
+    // nothing to read or write, so grants are refused up front with the reason.
+    readonly property var wallReadRoots: [home + "/Projects", home + "/Documents", home + "/Desktop",
+                                          home + "/Downloads", home + "/models", home + "/.ollama/models",
+                                          home + "/.local/state/aequalyn/localllm/models"]
+    readonly property var wallWriteRoots: [home + "/Projects", home + "/Documents", home + "/Desktop", home + "/Downloads"]
+    function underAny(path, roots) { return roots.some(function (r) { return r !== "" && BE.pathUnder(path, r) }) }
+    function tilde(s) { return String(s).split(root.home).join("~") }   // no String.replaceAll in this JS engine
+    function wallBlocked(path, write) {
+        if (!root.sandboxed || !path) return ""
+        if (write) return root.underAny(path, root.wallWriteRoots) ? "" : "outside the folders this plugin may change (" + root.tilde(root.wallWriteRoots.join(", ")) + ")"
+        return root.underAny(path, root.wallReadRoots) ? "" : "outside the folders this plugin may read (" + root.tilde(root.wallReadRoots.join(", ")) + ")"
+    }
+
     // ==================================================================
     //  persistence (kit KitStore -> ~/.local/state/aequalyn/localllm/)
     // ==================================================================
@@ -78,6 +102,8 @@ Item {
                      workspace: [], lastModel: "", think: false, maxRounds: 8, editMode: "ask", actionMode: "ask", newsRegion: "auto", numCtx: 8192 })
         onLoadedChanged: if (loaded) root.restore()
     }
+    // the sandbox host reads settings through a root property of this name
+    property alias settingsStore: store
     // chat history persistence -> ~/.local/state/aequalyn/localllm/chats.json
     KitStore {
         id: chatStore
@@ -118,8 +144,6 @@ Item {
     property bool serviceRunning: false
     property bool serviceBusy: false
     property string serviceNote: ""
-    property bool userServeRunning: serveProc.running
-    property bool llamaRunning: llamaProc.running
     property string version: ""
 
     readonly property string hwScript: Qt.resolvedUrl("helper/detect-hardware.sh").toString().replace("file://", "")
@@ -136,8 +160,9 @@ Item {
     // `--as localllm`, and `root_actions_of()` reads the pinned actions from this
     // plugin's plugin.json first (then Plugins.js for built-ins). The approval window
     // names the plugin, the action and the exact command; a denial or an unavailable
-    // gate lands in `onErr`, and the callers below fall back to the UNPRIVILEGED paths
-    // (`ollama serve`, our own llama-server). No root is ever reached any other way.
+    // gate lands in `onErr`, and the caller says how to start the service on the
+    // machine instead. No root is ever reached any other way. (Boxed, the caller is
+    // pinned by its process and needs no `--as`; it is passed anyway, harmlessly.)
     // a root action with visible feedback: the shell's approval window asks first
     function gateAction(actionId) {
         root.serviceNote = actionId + ": waiting for approval…"
@@ -175,10 +200,16 @@ Item {
             })
     }
 
-    // ----- service start/stop (real) -----
+    // ----- service start/stop -----
+    // Boxed: model servers belong to the host machine, never to this process.
+    // Ollama's system service is started/stopped through the root gate (the
+    // supervisor runs it outside the wall); llama.cpp is whatever server the
+    // user already runs (its start/stop is theirs: this wall has no session
+    // bus to drive a user service, and a model loaded in here would blow the
+    // wall's RAM/CPU budget); OpenCode manages its own service process.
     function startService() {
         if (root.serviceBusy) return
-        root.serviceBusy = true; root.serviceNote = "starting…"; root._cpuFallback = false
+        root.serviceBusy = true; root.serviceNote = "starting…"
         if (root.backend === "opencode") {
             // OpenCode manages its own service; ask it to start, then poll
             cr.run(["opencode", "service", "start"], function () {
@@ -190,79 +221,20 @@ Item {
         if (root.backend === "ollama") {
             BE.health("ollama", root.baseUrl, function (ok) {
                 if (ok) { root.serviceBusy = false; root.serviceNote = ""; root.refreshService(); return }
-                // 1) system service via the root gate, only if `start-ollama` is pinned + approved
-                // 2) otherwise unprivileged user-mode `ollama serve` (no root needed)
+                // the host's ollama system service, through the root gate
                 root.gateRun("start-ollama",
                     function () { root.pollHealth() },
-                    function () { root.spawnServe(); root.pollHealth() })
+                    function (out) { root.serviceBusy = false; root.serviceNote = "Ollama not started (root gate: " + String(out || "denied").slice(0, 160) + "). Start it on this machine (systemctl start ollama), then Refresh."; root.refreshService() })
             })
             return
         }
-        // llama.cpp: the plugin runs llama-server itself, unprivileged, on a picked .gguf
-        root.spawnLlamaServer(); root.pollHealth()
+        // llama.cpp: connect to the server already running on this machine
+        root.serviceNote = "looking for your llama-server on 127.0.0.1:" + root.effPort + "…"
+        root.pollHealth()
     }
-    function spawnServe() {
-        if (serveProc.running) return
-        // don't spawn a second server if one is already reachable (e.g. systemd started it, or `start-ollama` ran)
-        BE.health("ollama", root.baseUrl, function (ok) {
-            if (ok) { root.refreshService(); return }
-            serveProc.command = ["ollama", "serve"]
-            serveProc.running = true
-        })
-    }
-    Process { id: serveProc; onRunningChanged: root.refreshService() }
-
-    function spawnLlamaServer(forceCpu) {
-        var model = root.ggufModel
-        if (!model) { root.serviceNote = "no .gguf model selected"; root.serviceBusy = false; return }
-        // a llama-server systemd user service (Vulkan, big context) serves the model:
-        // start it instead of spawning a second server on the same port
-        if (forceCpu !== true) {
-            cr.run(["systemctl", "--user", "cat", "llama-server.service"], function (out, code) {
-                if (code === 0) {
-                    root._stoppingLlama = false; root.serviceBusy = true
-                    cr.run(["systemctl", "--user", "start", "llama-server.service"], function () { root.serviceBusy = false })
-                } else {
-                    root.killLlama()
-                    llamaProc.command = ["llama-server", "-m", model, "--host", "127.0.0.1", "--port", String(root.effPort),
-                                         "-ngl", String(root.nglGuess()), "-c", String(root.ctxSize), "--alias", "local"]
-                    llamaProc.running = true
-                    root._stoppingLlama = false; root.serviceBusy = false
-                }
-            })
-            return
-        }
-        root.killLlama()
-        var ngl = 0
-        llamaProc.command = ["llama-server", "-m", model, "--host", "127.0.0.1", "--port", String(root.effPort),
-                             "-ngl", String(ngl), "-c", String(root.ctxSize), "--alias", "local"]
-        llamaProc.running = true
-        root._stoppingLlama = false; root.serviceBusy = false
-    }
-    Process { id: llamaProc; onRunningChanged: root.refreshService()
-        stderr: StdioCollector { id: llamaErr }
-        onExited: function (code) { var intentional = root._stoppingLlama === true; root._stoppingLlama = false; if (code !== 0 && !intentional) { root.serviceNote = "llama-server exited " + code + ": " + String(llamaErr.text || "").trim().split("\n").slice(-2).join(" "); root.serviceBusy = false; root.serviceRunning = false } } }
-    // hard-stop our own llama-server (child only; never Ollama's inner /usr/lib/ollama server)
-    // a llama-server systemd user service is stopped instead: it holds the model in RAM
-    function killLlama() {
-        root._stoppingLlama = true
-        var pid = 0
-        try { pid = Number(llamaProc.processId) || 0 } catch (e) { pid = 0 }
-        try { llamaProc.running = false } catch (e) {}
-        if (pid > 0) cr.run(["kill", "-TERM", String(pid)], function () {})
-        else cr.run(["systemctl", "--user", "stop", "llama-server.service"], function () {})
-    }
-    property bool _stoppingLlama: false
-    property string ggufModel: ""          // path to a .gguf for llama.cpp
-    property int ctxSize: 4096
-    function nglGuess() {
-        // run llama-server on CPU (-ngl 0): reliable everywhere; _cpuFallback already retries CPU.
-        // (GPU offload can be re-enabled later; nothing is pinned.)
-        return 0
-    }
+    property string ggufModel: ""          // path to a .gguf for llama.cpp (what to ask the host's server for)
 
     property int _healthTries: 0
-    property bool _cpuFallback: false
     function pollHealth() {
         root._healthTries = 0
         healthTimer.start()
@@ -278,12 +250,12 @@ Item {
             }
             BE.health(root.backend, root.baseUrl, function (ok) {
                 if (ok) { healthTimer.stop(); root.serviceBusy = false; root.serviceNote = ""; root.refreshService() }
-                else if (++root._healthTries === 24 && root.backend === "llamacpp" && !root._cpuFallback && llamaProc.running) {
-                    // GPU build didn't come up -> respawn on CPU (-ngl 0), real fallback
-                    root._cpuFallback = true; root.serviceNote = "GPU offload failed; retrying on CPU…"
-                    root.spawnLlamaServer(true)
+                else if (++root._healthTries > 48) {
+                    healthTimer.stop(); root.serviceBusy = false
+                    root.serviceNote = root.backend === "llamacpp"
+                        ? "no llama-server reachable on 127.0.0.1:" + root.effPort + " — start one on this machine (e.g. your llama-server service), then Refresh"
+                        : "service did not come up"
                 }
-                else if (root._healthTries > 48) { healthTimer.stop(); root.serviceBusy = false; root.serviceNote = "service did not come up"; }
             })
         }
     }
@@ -297,40 +269,33 @@ Item {
             root.serviceRunning = false; root.loadedModel = ""
             return
         }
-        if (serveProc.running) serveProc.running = false    // kill only what we started
-        root.killLlama()
-        // best-effort systemd stop, only if `stop-ollama` is pinned + approved; a system service you don't own isn't stopped
-        if (root.backend === "ollama" && root.sysServiceActive) root.gateRun("stop-ollama", null, null)
-        root.serviceRunning = false; root.serviceBusy = false; root.loadedModel = ""; root.serviceNote = ""
-        root._healthTries = 0; root._cpuFallback = false
+        if (root.backend === "ollama") {
+            // only the root gate can stop the host's system service from in here
+            root.gateRun("stop-ollama",
+                function () { root.serviceNote = "Ollama stopped" },
+                function (out) { root.serviceNote = "Ollama was not stopped (root gate: " + String(out || "denied").slice(0, 160) + ")" })
+        } else if (root.backend === "llamacpp") {
+            root.serviceNote = "your llama-server keeps running — it is managed outside this plugin"
+        }
+        root.serviceRunning = false; root.serviceBusy = false; root.loadedModel = ""
+        root._healthTries = 0
         root.refreshService()
     }
 
     // ==============================================================
-    //  BACKEND SWITCHING: stop EVERYTHING first, then switch.
-    //  Selecting a backend stops every OTHER backend + unloads any agent/model:
-    //   - kill our own llama-server child (llama.cpp)
-    //   - stop our own `ollama serve` child
-    //   - unload any Ollama model (keep_alive:0, no root)
-    //   - ask Ollama systemd to stop via exec-root `stop-ollama` if not the target
-    //     (best-effort; can't stop a system service unprivileged if unpinned)
-    //   - `opencode service stop` + interrupt if not the target
-    //   - clear loaded model + OpenCode session + stop streaming/health
-    //  `keep` = the backend being selected (not stopped).
+    //  BACKEND SWITCHING: clear this plugin's own state, then switch.
+    //  Host services are the machine's, not this plugin's to stop: switching
+    //  unloads any Ollama model over its API, interrupts (and, when OpenCode
+    //  is not the target, stops) OpenCode's chat, and leaves a llama.cpp
+    //  server exactly as it was. It never asks for root.
+    //  `keep` = the backend being selected.
     // ==============================================================
     function stopEverything(keep): void {
-        healthTimer.stop(); root._healthTries = 0; root._cpuFallback = false; root.serviceBusy = false
+        healthTimer.stop(); root._healthTries = 0; root.serviceBusy = false
         if (root.streaming) { root.streaming = false; root.streamed = "" }
-        // unload any loaded model first
         if (root.backend === "ollama" && root.loadedModel) BE.unload("ollama", root.baseUrl, root.loadedModel, function () {})
         if (root.backend === "opencode") root.ocInterrupt()
-        // kill owned children
-        root.killLlama()
-        if (serveProc.running) serveProc.running = false
-        // stop services not being selected
-        if (keep !== "ollama" && root.sysServiceActive) root.gateRun("stop-ollama", null, null)
         if (keep !== "opencode") { cr.run(["opencode", "service", "stop"], function () {}, 20); root.ocInterrupt() }
-        // clear all loaded/agent state
         root.loadedModel = ""; root.ocSessionId = ""; root.serviceNote = ""; root.serviceRunning = false
         root.ggufModel = ""
     }
@@ -339,7 +304,7 @@ Item {
         root.stopEverything(key)                              // stop everything else first
         root.backend = key
         root.loadedModel = ""; root.ocSessionId = ""; root.serviceNote = ""; root.serviceBusy = false
-        root.ggufModel = ""; root._cpuFallback = false
+        root.ggufModel = ""
         root.persist(); root.refreshService(); root.scanGGUF()
     }
 
@@ -354,7 +319,7 @@ Item {
         // systemd system service active? (ollama)
         if (root.backend === "ollama") {
             cr.run(["systemctl", "is-active", "ollama"], function (out) { root.sysServiceActive = out.trim() === "active" })
-        } else root.sysServiceActive = llamaProc.running
+        } else root.sysServiceActive = false   // llama.cpp/OpenCode: the health check decides
         // version
         if (root.backend === "ollama") BE.getJson(root.baseUrl + "/api/version", function (j) { root.version = (j && j.version) || "" })
         // health -> serviceRunning
@@ -365,7 +330,7 @@ Item {
                 if (code === 0) root.refreshModels()
             })
         } else BE.health(root.backend, root.baseUrl, function (ok) {
-            root.serviceRunning = ok || serveProc.running || llamaProc.running || root.sysServiceActive
+            root.serviceRunning = ok || root.sysServiceActive
             if (ok) root.refreshModels()
         })
     }
@@ -457,9 +422,10 @@ Item {
     }
     function cancelDownload() { if (root._pullXhr) root._pullXhr.abort(); root.downloading = false }
 
-    // llama.cpp: use a GGUF the user already has locally (no downloads here)
+    // llama.cpp: use a GGUF the user's own server already serves (no downloads here,
+    // and this plugin never starts a server inside its wall)
     function downloadGGUF() {
-        root.serviceNote = "Copy a .gguf into the models folder, then press Refresh. This plugin does not download files."
+        root.serviceNote = "Start your llama-server with that .gguf on this machine, press Refresh, then Load. This plugin does not download files or spawn servers."
     }
 
     // local .gguf scan for llama.cpp
@@ -494,19 +460,26 @@ Item {
             })
             return
         }
-        // llama.cpp: (re)start llama-server on this .gguf; success is `serviceRunning` on the port
-        root.ggufModel = id; root.loadedModel = id; root.persist()
-        root.spawnLlamaServer(); root.pollHealth()
+        // llama.cpp: the host's server serves the one model it was started with.
+        // Load = ask for that model by the name the server itself reports.
+        root.ggufModel = id
+        BE.listModels("llamacpp", root.baseUrl, function (list, err) {
+            if (!err && list.some(function (m) { return m.id === id })) {
+                root.loadedModel = id; root.selectedModelId = id; root.persist(); root.serviceNote = ""
+            } else {
+                root.serviceNote = "your llama-server is not serving " + id + " — start it with that .gguf on this machine, then Load again"
+                root.refreshService()
+            }
+        })
     }
     function unloadModel() {
         var id = root.loadedModel; var backend = root.backend
         root.loadedModel = ""; root.persist()
         if (backend === "opencode") { root.ocInterrupt(); root.ocSessionId = ""; return }
         if (backend === "ollama" && id) { BE.unload("ollama", root.baseUrl, id, function () { root.refreshModels() }); return }
-        if (backend === "llamacpp") { // unload == stop llama-server
-            healthTimer.stop(); root._healthTries = 0; root._cpuFallback = false
-            root.killLlama()
-            root.serviceRunning = false; root.serviceBusy = false; root.serviceNote = "llama-server stopped"
+        if (backend === "llamacpp") { // forget the model here; the host server keeps serving it
+            healthTimer.stop(); root._healthTries = 0
+            root.serviceBusy = false; root.serviceNote = "forgotten here — your llama-server keeps running outside this plugin"
             root.refreshService()
         }
     }
@@ -537,6 +510,8 @@ Item {
     function addPath(path, type, name, size, files) {
         if (!path) return
         if (BE.isSensitive(path)) { root.serviceNote = "refused sensitive path: " + name; return }
+        var blocked = root.wallBlocked(path, false)
+        if (blocked) { root.serviceNote = "refused: " + blocked; return }
         if (root.workspace.some(w => w.path === path)) return
         root.workspace = root.workspace.concat([{ path: path, name: name || path.split("/").pop() || path,
             type: type || "file", size: size || "unknown", files: files != null ? files : null, granted: true }])
@@ -548,14 +523,19 @@ Item {
     function addPathReal(path, type) {
         cr.statPath(path, function (st) {
             root.addPath(path, st.type || type, path.split("/").pop(), st.size, st.files)
-            root.attachToComposer(root.workspace[root.workspace.length - 1])
+            var w = root.workspace.find(function (x) { return x.path === path })
+            if (w) root.attachToComposer(w)
         })
     }
+    function expandHome(p) {
+        var s = String(p || "").trim()
+        if (s === "~") return root.home
+        return s.indexOf("~/") === 0 ? root.home + s.slice(1) : s
+    }
+    property string newPath: ""      // Files page: path being typed (no portal dialogs behind the wall)
 
-    FileDialog { id: fileDialog; title: "Attach file(s)"; fileMode: FileDialog.OpenFiles
-        onAccepted: { for (let i = 0; i < selectedFiles.length; i++) root.addPathReal(selectedFiles[i].toString().replace("file://", ""), "file") } }
-    FolderDialog { id: folderDialog; title: "Attach folder"
-        onAccepted: root.addPathReal(selectedFolder.toString().replace("file://", ""), "folder") }
+    // No file/folder dialogs: behind the wall there is no desktop portal, so paths
+    // are typed (Files page) — the plugin can only be granted what its manifest declares.
 
     function confirmTool(ok) { root.showToolConfirm = false; if (root._toolConfirmCb) { let cb = root._toolConfirmCb; root._toolConfirmCb = null; cb(ok) } }
 
@@ -1006,6 +986,13 @@ Item {
 
     function runOsAction(tc, done) {
         var a = tc.arguments || {}
+        // Behind the wall a launched app would run in this plugin's empty home and
+        // private session, and Aequalyn's own folders are read-only here: only
+        // git_clone (network + a declared write folder) still makes sense.
+        if (root.sandboxed && tc.name !== "git_clone") {
+            done(root.toolResult("error: " + tc.name + " is unavailable behind this plugin's wall (it cannot launch apps or change desktop settings from here); git_clone still works"))
+            return
+        }
         switch (tc.name) {
         case "open_website": {
             var url = String(a.url || "").trim()
@@ -1304,8 +1291,6 @@ Item {
     Component.onDestruction: {
         healthTimer.stop(); typeTimer.stop(); ocTimer.stop()
         if (root._chatXhr) root._chatXhr.abort(); if (root._pullXhr) root._pullXhr.abort()
-        if (serveProc.running) serveProc.running = false        // stop only what WE started
-        if (llamaProc.running) llamaProc.running = false
         LocalLLMH.svc = null
     }
     IpcHandler {
@@ -1581,12 +1566,10 @@ Item {
                                 text: root.composerText; onTextChanged: root.composerText = text
                                 Keys.onPressed: event => {
                                     if ((event.modifiers & Qt.ControlModifier) && (event.key === Qt.Key_Return || event.key === Qt.Key_Enter)) { root.send(); event.accepted = true }
-                                    else if ((event.modifiers & Qt.ControlModifier) && event.key === Qt.Key_O) { fileDialog.open(); event.accepted = true }
+                                    else if ((event.modifiers & Qt.ControlModifier) && event.key === Qt.Key_O) { for (let i = 0; i < root.workspace.length; i++) if (root.workspace[i].granted) root.attachToComposer(root.workspace[i]); event.accepted = true }
                                 }
                             }
                             RowLayout { Layout.fillWidth: true; spacing: 6
-                                CcButton { text: "📎 file"; onClicked: fileDialog.open() }
-                                CcButton { text: "📁 folder"; onClicked: folderDialog.open() }
                                 CcButton { text: "@ granted"; onClicked: { for (let i = 0; i < root.workspace.length; i++) if (root.workspace[i].granted) root.attachToComposer(root.workspace[i]) } }
                                 Item { Layout.fillWidth: true }
                                 Text { visible: root.lastStat !== ""; text: root.lastStat; color: Cc.theme.textMuted; font.family: Cc.mono; font.pixelSize: 9 }
@@ -1642,8 +1625,8 @@ Item {
                         CcSection { visible: root.backend !== "opencode"; title: "install command"
                                     hint: "root via aequalyn-watchdog (needsRoot pinned); install the backend with your package manager"
                             CcNote { text: root.backend === "ollama"
-                                        ? "Ollama, then press Refresh; pull a model. Start uses your systemd service if present, else an unprivileged 'ollama serve'."
-                                        : "llama.cpp + a .gguf; this plugin runs llama-server itself, unprivileged." } }
+                                        ? "Ollama, then press Refresh; pull a model. Start asks the root gate to start this machine's ollama service."
+                                        : "llama.cpp: this plugin connects to a llama-server you run yourself on 127.0.0.1 (with your flags, context and model) — it never starts one inside its wall." } }
                         CcNote { visible: root.installLog !== ""; text: root.installLog.slice(-800) }
                         CcNote { visible: root.serviceNote !== ""; text: root.serviceNote }
                     }
@@ -1709,14 +1692,12 @@ Item {
                 // ===== 5: Download / llama.cpp =====
                 Flickable { visible: root.backend === "llamacpp"; clip: true; contentWidth: width; contentHeight: dl.implicitHeight; boundsBehavior: Flickable.StopAtBounds
                     ColumnLayout { id: dl; width: parent.width; spacing: 10
-                        CcSection { title: "llama.cpp GGUF"; hint: "llama-server serves one .gguf at a time; local files or a URL"
+                        CcSection { title: "llama.cpp GGUF"; hint: "your server serves one .gguf at a time, started by you on this machine"
                             CcField { placeholder: "local .gguf path"; text: root.ggufUrl; onTextChanged: root.ggufUrl = text; Layout.fillWidth: true }
-                            CcRow { icon: "📄"; title: "Selected GGUF"; sub: root.ggufModel || "none"; action: "Pick"; onActivated: fileDialog.open() }
+                            CcRow { icon: "📄"; title: "Model to ask for"; sub: root.ggufModel || "none picked yet" }
                             CcRow { icon: "↻"; title: "Scan models"; sub: "local .gguf + Ollama GGUF blobs"; action: "Scan"; onActivated: root.scanGGUF() }
-                            CcRow { icon: "▤"; title: "Context"; sub: root.ctxSize + " tokens"; trailing: CcSpin { from: 512; to: 131072; stepSize: 512; value: root.ctxSize; onValueModified: root.ctxSize = value } }
-                            CcRow { icon: "◈"; title: "GPU layers"; sub: "-ngl " + root.nglGuess() + " · falls back to -ngl 0 if GPU load fails" }
                         }
-                        CcNote { text: "Copy a .gguf into the models directory, then Start service in Backend." }
+                        CcNote { text: "This plugin connects to a llama-server you already run on 127.0.0.1 (for example your llama-server user service, with its own flags and context). Load picks a model your server actually serves; starting or restarting that server is yours to do on the machine." }
                     }
                 }
 
@@ -1739,11 +1720,11 @@ Item {
                             }
                             CcNote { visible: root.workspace.length === 0; text: "No files or folders added yet." }
                         }
-                        RowLayout { Layout.fillWidth: true
-                            CcButton { text: "＋ Add file"; onClicked: fileDialog.open() }
-                            CcButton { text: "＋ Add folder"; onClicked: folderDialog.open() }
-                            Item { Layout.fillWidth: true }
+                        RowLayout { Layout.fillWidth: true; spacing: 8
+                            CcField { Layout.fillWidth: true; placeholder: "~/Projects/myrepo or ~/Documents/file.txt"; text: root.newPath; onTextChanged: root.newPath = text }
+                            CcButton { text: "Add path"; primary: true; onClicked: { var p = root.expandHome(root.newPath); if (p !== "") root.addPathReal(p, "file"); root.newPath = "" } }
                         }
+                        CcNote { visible: root.sandboxed; text: "Behind its wall this plugin can only see the folders its manifest declares — read: " + root.tilde(root.wallReadRoots.join(", ")) + "; change: " + root.tilde(root.wallWriteRoots.join(", ")) + ". Paths outside them are refused." }
                     }
                 }
 
@@ -1771,7 +1752,9 @@ Item {
                         CcSection { title: "desktop actions"; hint: "reads are free; launches and settings changes ask first"
                             CcChoice { options: [ { key: "off", label: "Off" }, { key: "ask", label: "Ask (recommended)" }, { key: "allow", label: "Allow" } ]
                                 current: root.actionMode; onChosen: { root.actionMode = key; root.persist() } }
-                            CcNote { text: "Model can list apps, web apps, plugins, themes, wallpapers, windows, CPU/RAM/disk/GPU; open websites, web apps and apps; enable/disable plugins; set wallpaper or theme; git clone. Nothing runs as root." }
+                            CcNote { text: root.sandboxed
+                                ? "Behind its wall the model can still read system state and clone a repo into a declared folder, but it cannot launch apps or change desktop settings from in here. Nothing runs as root."
+                                : "Model can list apps, web apps, plugins, themes, wallpapers, windows, CPU/RAM/disk/GPU; open websites, web apps and apps; enable/disable plugins; set wallpaper or theme; git clone. Nothing runs as root." }
                         }
                         CcSection { title: "web & local news"; hint: "the LLM is local; these tools fetch public pages only when asked"
                             CcField { Layout.fillWidth: true; placeholder: "region: auto | RO | US | GB | DE …"; text: root.newsRegion
@@ -1819,7 +1802,7 @@ Item {
                             CcRow { icon: "▣"; title: "Chats"; sub: root.chats.length + " saved conversations" }
                             CcRow { icon: "↻"; title: "Shell restart"; sub: "chats and settings are restored from ~/.local/state/aequalyn/localllm/" }
                         }
-                        CcNote { text: "Keybind: Super + Shift + A · bar robot icon · qs ipc call localllm toggle" }
+                        CcNote { text: "Keybind: Super + Shift + A (bind: aequalyn-watchdog plugin-call localllm toggle) · bar robot icon" }
                     }
                 }
             }
@@ -1832,7 +1815,7 @@ Item {
                     text: root.backendInfo.label + " · " + (root.serviceRunning ? "127.0.0.1:" + root.effPort : "stopped") + " · offline"
                     color: Cc.theme.textMuted; font.family: Cc.mono; font.pixelSize: 9 }
                 Text { anchors.right: parent.right; anchors.rightMargin: 16; anchors.verticalCenter: parent.verticalCenter
-                    text: "Esc close    Ctrl+Enter send    Ctrl+O attach"
+                    text: "Esc close    Ctrl+Enter send    Ctrl+O attach granted"
                     color: Cc.theme.textMuted; font.family: Cc.mono; font.pixelSize: 9 }
             }
 
@@ -1956,15 +1939,5 @@ Item {
         MouseArea { id: ma; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
             onClicked: cb.clicked() }
         ToolTip.visible: ma.containsMouse; ToolTip.text: cb.tip
-    }
-
-    // the one local control still used in this UI (same palette as Settings)
-    component CcSpin: SpinBox {
-        palette.window: Cc.theme.bgBase; palette.windowText: Cc.theme.textPrimary
-        palette.base: Cc.theme.bgBase; palette.text: Cc.theme.textPrimary
-        palette.button: Cc.theme.bgSurface; palette.buttonText: Cc.theme.textPrimary
-        palette.highlight: Cc.theme.accentPrimary; palette.highlightedText: Cc.theme.bgBase
-        font.family: Cc.sans; font.pixelSize: 10
-        implicitWidth: 120
     }
 }
