@@ -202,7 +202,7 @@ Item {
         gateRun(action,
             function (out) { root.installLog += (out || "install ok") + "\n"; root.installing = false; root.refreshService() },
             function (out) {
-                root.installLog += "Root gate unavailable. Install the backend with your package manager, then press Refresh.\n" + (out || "") + "\n"
+                root.installLog += "The root gate didn't run it (see above). Install the backend with your package manager, then press Refresh.\n" + (out || "") + "\n"
                 root.installing = false
                 root.refreshService()
             })
@@ -1723,14 +1723,17 @@ Item {
                 }
 
                 // ===== 5: Download / llama.cpp =====
-                Flickable { visible: root.backend === "llamacpp"; clip: true; contentWidth: width; contentHeight: dl.implicitHeight; boundsBehavior: Flickable.StopAtBounds
+                // No visible: binding here: the StackLayout owns page visibility,
+                // and a binding on it draws this page over whichever page is current.
+                Flickable { clip: true; contentWidth: width; contentHeight: dl.implicitHeight; boundsBehavior: Flickable.StopAtBounds
                     ColumnLayout { id: dl; width: parent.width; spacing: 10
-                        CcSection { title: "llama.cpp GGUF"; hint: "your server serves one .gguf at a time, started by you on this machine"
+                        CcNote { visible: root.backend !== "llamacpp"; text: "This page is for the llama.cpp backend. Switch the runner to llama.cpp (Setup → Backend) to pick a model file here; downloading models is the Ollama backend's job (Model → Download)." }
+                        CcSection { visible: root.backend === "llamacpp"; title: "llama.cpp GGUF"; hint: "your server serves one .gguf at a time, started by you on this machine"
                             CcField { placeholder: "local .gguf path"; text: root.ggufUrl; onTextChanged: root.ggufUrl = text; Layout.fillWidth: true }
                             CcRow { icon: "📄"; title: "Model to ask for"; sub: root.ggufModel || "none picked yet" }
                             CcRow { icon: "↻"; title: "Scan models"; sub: "local .gguf + Ollama GGUF blobs"; action: "Scan"; onActivated: root.scanGGUF() }
                         }
-                        CcNote { text: "This plugin connects to a llama-server you already run on 127.0.0.1 (for example your llama-server user service, with its own flags and context). Load picks a model your server actually serves; starting or restarting that server is yours to do on the machine." }
+                        CcNote { visible: root.backend === "llamacpp"; text: "This plugin connects to a llama-server you already run on 127.0.0.1 (for example your llama-server user service, with its own flags and context). Load picks a model your server actually serves; starting or restarting that server is yours to do on the machine." }
                     }
                 }
 
