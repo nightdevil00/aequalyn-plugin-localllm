@@ -1,0 +1,18 @@
+[Unit]
+Description=Local llama.cpp server (llama-load, any GGUF in ~/Models)
+After=network.target
+
+[Service]
+Type=simple
+# Foreground server using ~/.config/llama-load/config.json (default_model, port, ctx, gpu_layers).
+# Change models by editing that config, or override here:
+#   ExecStart=%h/.local/bin/llama-load serve <model-substring> --force
+ExecStart=%h/.local/bin/llama-load serve
+WorkingDirectory=%h/Models
+Restart=on-failure
+RestartSec=2
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=default.target

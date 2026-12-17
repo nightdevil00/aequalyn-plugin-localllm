@@ -1,6 +1,7 @@
 module localllm
 
-singleton LocalLLMH 1.0 LocalLLMH.qml
-LocalLLM 1.0 LocalLLM.qml
-ContextReader 1.0 ContextReader.qml
-Net 1.0 Net.qml
+LocalLlama 1.0 LocalLlama.qml
+singleton LocalLlamaService 1.0 LocalLlamaService.qml
+singleton LocalLlamaHost 1.0 LocalLlamaHost.qml
+Llama 1.0 Llama.qml
+LlamaQuick 1.0 LlamaQuick.qml

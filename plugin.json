@@ -1,111 +1,12 @@
 {
   "id": "localllm",
-  "label": "Local LLM",
-  "entry": "LocalLLM.qml",
-  "icon": "󰚩",
-  "group": "background",
-  "keys": "Super + Shift + A",
-  "about": "GUI chat for local Ollama / llama.cpp / OpenCode models with granted-file context. Runs boxed, behind its wall.",
-  "version": "1.2.0",
+  "label": "Local LLM models",
+  "entry": "LocalLlama.qml",
+  "icon": "󰻠",
+  "group": "screen",
+  "keys": "",
+  "about": "Loads local GGUF models from the bar and wires them into OpenCode.",
+  "version": "1.0.0",
   "repo": "https://github.com/nightdevil00/aequalyn-plugin-localllm",
-  "widget": "LocalLLMButton.qml",
-  "slot": {
-    "width": 32
-  },
-  "needs": {
-    "network": true,
-    "files": [
-      "~/Projects:write",
-      "~/Documents:write",
-      "~/Desktop:write",
-      "~/Downloads:write",
-      "~/models:read",
-      "~/.ollama/models:read",
-      "~/.config/opencode:read"
-    ]
-  },
-  "needsRoot": [
-    {
-      "id": "install-ollama",
-      "label": "Install Ollama",
-      "about": "Install the ollama package",
-      "command": [
-        "/usr/bin/pacman",
-        "-S",
-        "--noconfirm",
-        "ollama"
-      ]
-    },
-    {
-      "id": "install-llamacpp",
-      "label": "Install llama.cpp",
-      "about": "Install the llama-cpp package",
-      "command": [
-        "/usr/bin/pacman",
-        "-S",
-        "--noconfirm",
-        "llama-cpp"
-      ]
-    },
-    {
-      "id": "start-ollama",
-      "label": "Start Ollama",
-      "about": "systemctl start ollama",
-      "command": [
-        "/usr/bin/systemctl",
-        "start",
-        "ollama"
-      ]
-    },
-    {
-      "id": "stop-ollama",
-      "label": "Stop Ollama",
-      "about": "systemctl stop ollama",
-      "command": [
-        "/usr/bin/systemctl",
-        "stop",
-        "ollama"
-      ]
-    },
-    {
-      "id": "enable-ollama",
-      "label": "Enable Ollama",
-      "about": "systemctl enable ollama (start at boot)",
-      "command": [
-        "/usr/bin/systemctl",
-        "enable",
-        "ollama"
-      ]
-    },
-    {
-      "id": "disable-ollama",
-      "label": "Disable Ollama",
-      "about": "systemctl disable ollama",
-      "command": [
-        "/usr/bin/systemctl",
-        "disable",
-        "ollama"
-      ]
-    },
-    {
-      "id": "start-llamacpp-user",
-      "label": "Start llama-server (user service)",
-      "about": "Starts your llama-server user service (systemctl --user start llama-server.service) running as the user who invoked the gate",
-      "command": [
-        "/bin/sh",
-        "-c",
-        "u=${SUDO_USER:-$(id -un)}; exec runuser -u \"$u\" -- env HOME=$(getent passwd \"$u\" | cut -d: -f6) XDG_RUNTIME_DIR=/run/user/$(id -u \"$u\") systemctl --user start llama-server.service"
-      ]
-    },
-    {
-      "id": "stop-llamacpp-user",
-      "label": "Stop llama-server (user service)",
-      "about": "Stops your llama-server user service (systemctl --user stop llama-server.service) running as the user who invoked the gate",
-      "command": [
-        "/bin/sh",
-        "-c",
-        "u=${SUDO_USER:-$(id -un)}; exec runuser -u \"$u\" -- env HOME=$(getent passwd \"$u\" | cut -d: -f6) XDG_RUNTIME_DIR=/run/user/$(id -u \"$u\") systemctl --user stop llama-server.service"
-      ]
-    }
-  ]
+  "widget": "Llama.qml"
 }

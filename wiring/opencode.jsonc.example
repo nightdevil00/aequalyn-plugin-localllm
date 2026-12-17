@@ -1,0 +1,18 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  // No "model" key here by hand: loading a model in the bar panel (or
+  // `llama-load wire-opencode <model>`) sets it to "llama/<id>", and
+  // unloading clears it again. That is what makes a plain `opencode`
+  // run start on the loaded model.
+  "plugins": [
+    {
+      "package": "/home/mihai/.config/opencode/plugins/local-llama",
+      "options": {
+        "modelsDir": "/home/mihai/Models",
+        "loader": "/home/mihai/.local/bin/llama-load",
+        "host": "127.0.0.1",
+        "port": 8080
+      }
+    }
+  ]
+}

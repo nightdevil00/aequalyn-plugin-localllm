@@ -1,0 +1,791 @@
+#!/usr/bin/env python3
+"""llama-load — universal local GGUF loader for llama.cpp (llama-server / llama-cli).
+
+One loader for every model in ~/Models (override with LLAMA_MODELS_DIR or
+~/.config/llama-load/config.json). Auto-detects per-model companions:
+  * <name>.mmproj*.gguf                  -> passed as --mmproj
+  * <name>.gguf.chat-template.jinja      -> passed as --chat-template-file
+
+Examples:
+  llama-load list
+  llama-load start                                  # config default model, foreground server
+  llama-load start heretic -d                       # detached server, substring match
+  llama-load serve                                  # foreground (systemd unit uses this)
+  llama-load stop  /  llama-load status  /  llama-load logs -f
+  llama-load chat heretic -p "hello"                # llama-cli one-shot / interactive chat
+  llama-load bench heretic
+  llama-load download mradermacher/DeepSeek-V4-Pro-Qwen3.5-4B-UNCENSORED-heretic-GGUF \\
+      DeepSeek-V4-Pro-Qwen3.5-4B-UNCENSORED-heretic.Q6_K.gguf
+  llama-load update                                 # git pull + rebuild latest llama.cpp
+Pass extra llama-server/llama-cli flags after `--`, e.g.:
+  llama-load start heretic -- -fa on --no-mmap
+"""
+import argparse
+import json
+import os
+import shlex
+import shutil
+import signal
+import subprocess
+import sys
+import time
+import urllib.request
+import urllib.error
+from pathlib import Path
+
+HOME = Path.home()
+STATE_DIR = Path(os.environ.get("XDG_STATE_HOME", HOME / ".local/state")) / "llama-load"
+CONFIG_PATH = Path(os.environ.get("XDG_CONFIG_HOME", HOME / ".config")) / "llama-load" / "config.json"
+PID_FILE = STATE_DIR / "server.pid"
+STATE_FILE = STATE_DIR / "server.json"
+LOG_FILE = STATE_DIR / "server.log"
+
+DEFAULTS = {
+    "models_dir": str(HOME / "Models"),
+    "default_model": "DeepSeek-V4-Pro-Qwen3.5-4B-UNCENSORED-heretic.Q4_K_M.gguf",
+    "host": "127.0.0.1",
+    "port": 8080,
+    "ctx": 32768,
+    "gpu_layers": "all",   # "all" -> 99, "none" -> 0, or an integer
+    "threads": 0,          # 0 = llama.cpp default
+    "llama_cpp_dir": str(HOME / "llama.cpp"),
+    "allow_large": False,  # allow models larger than available RAM without --force
+}
+
+
+def load_config():
+    cfg = dict(DEFAULTS)
+    if CONFIG_PATH.is_file():
+        try:
+            cfg.update(json.loads(CONFIG_PATH.read_text(encoding="utf-8")))
+        except Exception as e:
+            print(f"warning: ignoring bad config {CONFIG_PATH}: {e}", file=sys.stderr)
+    if os.environ.get("LLAMA_MODELS_DIR"):
+        cfg["models_dir"] = os.environ["LLAMA_MODELS_DIR"]
+    cfg["models_dir"] = str(Path(cfg["models_dir"]).expanduser())
+    cfg["llama_cpp_dir"] = str(Path(cfg["llama_cpp_dir"]).expanduser())
+    return cfg
+
+
+def find_bin(name, cfg):
+    """Locate llama-server/llama-cli/llama-bench: PATH, then ~/llama.cpp/build/bin."""
+    env = os.environ.get(f"LLAMA_{name.upper().replace('-', '_')}_BIN")
+    candidates = []
+    if env:
+        candidates.append(Path(env).expanduser())
+    found = shutil.which(name)
+    if found:
+        candidates.append(Path(found))
+    candidates.append(Path(cfg["llama_cpp_dir"]) / "build" / "bin" / name)
+    candidates.append(HOME / ".local" / "bin" / name)
+    for c in candidates:
+        if c.is_file() and os.access(c, os.X_OK):
+            return str(c)
+    sys.exit(f"error: {name} not found. Run `llama-load update` to build latest llama.cpp into {cfg['llama_cpp_dir']}")
+
+
+def mem_available_gb():
+    try:
+        for line in Path("/proc/meminfo").read_text().splitlines():
+            if line.startswith("MemAvailable:"):
+                return int(line.split()[1]) / 1024 / 1024
+    except Exception:
+        pass
+    return 0.0
+
+
+def is_mmproj(p: Path):
+    return "mmproj" in p.name.lower()
+
+
+def list_models(cfg):
+    """All loadable models under models_dir (recursive), mmproj excluded."""
+    root = Path(cfg["models_dir"])
+    if not root.is_dir():
+        return []
+    out = [p for p in root.rglob("*.gguf") if not is_mmproj(p)]
+    # drop split-part continuations (…-00001-NN.gguf); first part is the entry point
+    out = [p for p in out if not (len(p.name) > 5 and p.name[-10:-5] == "-0000" or "-000" in p.stem[-6:])]
+    return sorted(out, key=lambda p: p.name.lower())
+
+
+def quant_guess(name):
+    import re
+    m = re.search(r"(IQ\d(?:_[A-Z]+)?|Q\d(?:_K(?:_[A-Z]+)?|_XL)?|F16|BF16|Q8_0|Q4_0|Q5_0)", name.upper())
+    return m.group(1) if m else "?"
+
+
+def resolve_model(arg, cfg):
+    models = list_models(cfg)
+    if not arg:
+        arg = cfg.get("default_model") or ""
+    p = Path(arg).expanduser()
+    if p.is_file():
+        return p
+    if not models:
+        sys.exit(f"error: no .gguf models in {cfg['models_dir']} (get one with `llama-load download ...`)")
+    # exact basename / stem
+    for cand in (arg, arg + ".gguf"):
+        for m in models:
+            if m.name == cand or m.stem == cand:
+                return m
+    # unique substring (case-insensitive)
+    hits = [m for m in models if arg.lower() in m.name.lower() or arg.lower() in m.stem.lower()]
+    if len(hits) == 1:
+        return hits[0]
+    if len(hits) > 1:
+        lst = "\n  ".join(str(m.name) for m in hits)
+        sys.exit(f"error: '{arg}' is ambiguous, matches:\n  {lst}")
+    # config default missing -> fall back to first model with a hint
+    lst = "\n  ".join(m.name for m in models)
+    sys.exit(f"error: model '{arg}' not found in {cfg['models_dir']}. Available:\n  {lst}")
+
+
+def find_mmproj(model: Path, explicit=None):
+    if explicit == "none":
+        return None
+    if explicit:
+        return Path(explicit).expanduser()
+    prefix = model.stem.rsplit(".", 1)[0] if "." in model.stem else model.stem
+    # renamed-to-match convention: <full-model-stem>.mmproj-<quant>.gguf (e.g. Unsloth mmproj-F16 renamed)
+    direct = sorted(model.parent.glob(model.stem + ".mmproj-*.gguf"))
+    if direct:
+        direct.sort(key=lambda p: (0 if "Q8_0" in p.name.upper() else 1, p.name))
+        return direct[0]
+    cands = [p for p in model.parent.glob("*.gguf") if is_mmproj(p)
+             and p.name.split(".mmproj")[0] == prefix]
+    if not cands:  # looser: shares the model prefix before the quant dot-segment
+        cands = [p for p in model.parent.glob("*mmproj*.gguf") if p.name.startswith(prefix[:24])]
+    if not cands:
+        return None
+    cands.sort(key=lambda p: (0 if "Q8_0" in p.name.upper() else 1, p.name))
+    return cands[0]
+
+
+def find_template(model: Path, explicit=None):
+    if explicit == "none":
+        return None
+    if explicit:
+        return Path(explicit).expanduser()
+    for cand in (model.parent / (model.name + ".chat-template.jinja"),
+                 model.parent / (model.stem + ".chat-template.jinja")):
+        if cand.is_file():
+            return cand
+    hits = sorted(model.parent.glob(model.stem + "*.chat-template.jinja"))
+    return hits[0] if hits else None
+
+
+def ngl_value(v):
+    if v is None:
+        return "99"
+    s = str(v).strip().lower()
+    if s in ("all", "full", "99"):
+        return "99"
+    if s in ("none", "cpu", "0"):
+        return "0"
+    return s
+
+
+def check_fit(model: Path, cfg, force):
+    size_gb = model.stat().st_size / 1e9
+    avail = mem_available_gb()
+    print(f"model: {model.name} ({size_gb:.1f} GB), MemAvailable: {avail:.1f} GB")
+    if size_gb > avail * 0.95 and not force and not cfg.get("allow_large"):
+        msg = (f"warning: model file ({size_gb:.1f} GB) is larger than available RAM "
+               f"({avail:.1f} GB). It can only run mmap-paged (slow/thrashy) or will OOM.\n"
+               f"Continue anyway? Pass --force to skip this prompt.")
+        if sys.stdin.isatty():
+            if input(msg + " [y/N] ").strip().lower() not in ("y", "yes"):
+                sys.exit("aborted (use --force to override)")
+        else:
+            sys.exit(f"error: {msg} (non-interactive: pass --force)")
+
+
+
+def server_cmd(cfg, model: Path, a):
+    cmd = [find_bin("llama-server", cfg), "-m", str(model),
+           "--host", str(a.host or cfg["host"]), "--port", str(a.port or cfg["port"]),
+           "-c", str(a.ctx or cfg["ctx"]), "-ngl", ngl_value(a.ngl if a.ngl is not None else cfg["gpu_layers"])]
+    if a.parallel:
+        cmd += ["-np", str(a.parallel)]
+    if a.threads:
+        cmd += ["-t", str(a.threads)]
+    alias = a.alias or model.stem
+    cmd += ["-a", alias]
+    if not a.no_mmproj:
+        mm = find_mmproj(model, a.mmproj)
+        if mm:
+            cmd += ["-mm", str(mm)]
+    if not a.no_chat_template:
+        tpl = find_template(model, a.chat_template_file)
+        if tpl:
+            cmd += ["--chat-template-file", str(tpl)]
+    cmd += clean_extra(a.extra)
+    return cmd, {"model": model.name, "model_path": str(model), "alias": alias,
+                 "host": str(a.host or cfg["host"]), "port": int(a.port or cfg["port"])}
+
+
+def clean_extra(extra):
+    if not extra:
+        return []
+    extra = list(extra)
+    if extra and extra[0] == "--":
+        extra = extra[1:]
+    return extra
+
+
+def write_state(state, pid=None):
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    if pid:
+        PID_FILE.write_text(f"{pid}\n")
+    STATE_FILE.write_text(json.dumps(state, indent=2))
+
+
+def health(host, port, timeout=2):
+    try:
+        with urllib.request.urlopen(f"http://{host}:{port}/health", timeout=timeout) as r:
+            return r.status == 200
+    except Exception:
+        return False
+
+
+def wait_health(host, port, proc=None, deadline_s=240):
+    t0 = time.time()
+    while time.time() - t0 < deadline_s:
+        if proc is not None and proc.poll() is not None:
+            return False
+        if health(host, port):
+            return True
+        time.sleep(1.0)
+    return False
+
+
+def read_pid():
+    try:
+        return int(PID_FILE.read_text().strip())
+    except Exception:
+        return None
+
+
+def pid_alive(pid):
+    if not pid:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except Exception:
+        return False
+
+
+def opencode_config_path():
+    env = os.environ.get("OPENCODE_CONFIG")
+    if env:
+        return Path(env).expanduser()
+    base = Path(os.environ.get("XDG_CONFIG_HOME", HOME / ".config")) / "opencode"
+    for name in ("opencode.jsonc", "opencode.json"):
+        if (base / name).is_file():
+            return base / name
+    return base / "opencode.jsonc"
+
+
+def read_wired_default(path=None):
+    import re
+    path = path or opencode_config_path()
+    try:
+        text = path.read_text(encoding="utf-8")
+    except Exception:
+        return ""
+    m = re.search(r'"model"\s*:\s*"([^"]*)"', text)
+    return m.group(1) if m else ""
+
+
+def write_wired_default(value):
+    """Set (value like 'llama/<id>') or clear (None, llama/* only) the default model
+    in ~/.config/opencode/opencode.jsonc, preserving everything else. Returns (changed, current)."""
+    import re
+    path = opencode_config_path()
+    current = read_wired_default(path)
+    if not path.is_file():
+        data = {"$schema": "https://opencode.ai/config.json"}
+        if value:
+            data["model"] = value
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+        return True, (value or "")
+    text = path.read_text(encoding="utf-8")
+    pat = re.compile(r'^[ \t]*"model"\s*:\s*"[^"]*"\s*,?[ \t]*\r?\n?', re.M)
+    m = pat.search(text)
+    if value is None:
+        if not current.startswith("llama/"):
+            return False, current
+        text = pat.sub("", text, count=1)
+        path.write_text(text, encoding="utf-8")
+        return True, ""
+    if current == value:
+        return False, current
+    line = f'  "model": "{value}",\n'
+    if m:
+        text = pat.sub(line, text, count=1)
+    else:
+        schema = re.search(r'^[ \t]*"\$schema"[^\n]*\n', text, re.M)
+        if schema:
+            text = text[:schema.end()] + line + text[schema.end():]
+        else:
+            brace = text.find("{\n")
+            text = text[:brace + 2] + line + text[brace + 2:] if brace >= 0 else line + text
+    path.write_text(text, encoding="utf-8")
+    return True, value
+
+
+def do_start(args, cfg, foreground):
+    model = resolve_model(args.model, cfg)
+    state_extra = {}
+    cmd, state = server_cmd(cfg, model, args)
+    state_extra = state
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    if args.dry_run:
+        print(shlex.join(cmd))
+        return 0
+    check_fit(model, cfg, args.force)
+    print("running:", shlex.join(cmd), flush=True)
+    if foreground:
+        write_state(state_extra, pid=os.getpid())
+        proc = subprocess.Popen(cmd)
+        def _forward(signum, _frame):
+            try:
+                proc.terminate()
+            except Exception:
+                pass
+        signal.signal(signal.SIGTERM, _forward)
+        try:
+            return proc.wait()
+        except KeyboardInterrupt:
+            proc.terminate()
+            return 130
+        finally:
+            PID_FILE.unlink(missing_ok=True)
+    # detached: loading a model replaces any currently running server
+    existing = read_pid()
+    if pid_alive(existing):
+        print(f"replacing running server pid {existing} ...")
+        terminate_pid(existing)
+        PID_FILE.unlink(missing_ok=True)
+        time.sleep(0.5)
+    log = open(LOG_FILE, "ab")
+    proc = subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT,
+                            stdin=subprocess.DEVNULL, start_new_session=True, cwd=str(model.parent))
+    write_state(state_extra, pid=proc.pid)
+    print(f"started pid {proc.pid}, log: {LOG_FILE}")
+    if wait_health(state_extra["host"], state_extra["port"], proc):
+        print(f"ready: http://{state_extra['host']}:{state_extra['port']}/v1  (model: {state_extra['alias']})")
+        return 0
+    print("error: server did not become healthy; last log lines:", file=sys.stderr)
+    try:
+        lines = LOG_FILE.read_text(errors="replace").splitlines()[-20:]
+        print("\n".join(lines), file=sys.stderr)
+    except Exception:
+        pass
+    return 1
+
+
+def terminate_pid(pid):
+    try:
+        os.killpg(os.getpgid(pid), signal.SIGTERM)
+    except Exception:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except Exception:
+            pass
+    for _ in range(50):
+        if not pid_alive(pid):
+            break
+        time.sleep(0.2)
+    if pid_alive(pid):
+        try:
+            os.killpg(os.getpgid(pid), signal.SIGKILL)
+        except Exception:
+            pass
+
+
+def do_stop(cfg):
+    pid = read_pid()
+    if not pid_alive(pid):
+        print("not running (no live pidfile)")
+        PID_FILE.unlink(missing_ok=True)
+        return 0
+    print(f"stopping pid {pid} ...")
+    terminate_pid(pid)
+    PID_FILE.unlink(missing_ok=True)
+    print("stopped")
+    return 0
+
+
+def do_status(cfg, args=None):
+    pid = read_pid()
+    state = {}
+    try:
+        state = json.loads(STATE_FILE.read_text())
+    except Exception:
+        pass
+    if args is not None and getattr(args, "json", False):
+        running = pid_alive(pid)
+        host = str(state.get("host", cfg.get("host", "127.0.0.1")))
+        port = int(state.get("port", cfg.get("port", 8080)))
+        out = {
+            "running": running,
+            "healthy": bool(running and health(host, port)),
+            "pid": pid if running else None,
+            "model": state.get("model", "") if running else "",
+            "alias": state.get("alias", "") if running else "",
+            "model_path": state.get("model_path", "") if running else "",
+            "host": host,
+            "port": port,
+            "endpoint": f"http://{host}:{port}/v1",
+            "wired": read_wired_default(),
+        }
+        print(json.dumps(out))
+        return 0
+    print(f"pid: {pid if pid_alive(pid) else 'not running'}")
+    if state:
+        print(f"model: {state.get('alias')} ({state.get('model_path')})")
+        print(f"endpoint: http://{state.get('host')}:{state.get('port')}/v1")
+        if pid_alive(pid) and health(state.get("host", "127.0.0.1"), int(state.get("port", 8080))):
+            print("health: ok")
+            try:
+                with urllib.request.urlopen(f"http://{state.get('host')}:{state.get('port')}/v1/models", timeout=3) as r:
+                    print("models:", r.read().decode()[:1000])
+            except Exception as e:
+                print("models: (unavailable)", e)
+        elif pid_alive(pid):
+            print("health: pid alive, /health not answering yet")
+    return 0 if pid_alive(pid) else 1
+
+
+def do_list(cfg, args=None):
+    models = list_models(cfg)
+    avail = mem_available_gb()
+    if args is not None and getattr(args, "json", False):
+        default_name = Path(str(cfg.get("default_model", ""))).name
+        out = []
+        for m in models:
+            gb = m.stat().st_size / 1e9
+            out.append({
+                "name": m.name,
+                "id": m.stem,
+                "size_gb": round(gb, 2),
+                "quant": quant_guess(m.name),
+                "fit": gb <= avail,
+                "default": m.name == default_name,
+                "mmproj": find_mmproj(m) is not None,
+                "template": find_template(m) is not None,
+            })
+        print(json.dumps(out))
+        return 0
+    default_name = Path(str(cfg.get("default_model", ""))).name
+    if not models:
+        print(f"no .gguf models in {cfg['models_dir']}\nGet one: llama-load download <hf-repo> <file.gguf>")
+        return 0
+    print(f"{'MODEL':<64} {'SIZE':>8}  {'QUANT':<8} FIT")
+    for m in models:
+        gb = m.stat().st_size / 1e9
+        fit = "ok" if gb <= avail else "TOO BIG for RAM"
+        mark = " (default)" if m.name == default_name else ""
+        mm = find_mmproj(m)
+        tpl = find_template(m)
+        extra = []
+        if mm:
+            extra.append("mmproj")
+        if tpl:
+            extra.append("chat-template")
+        print(f"{m.name:<64} {gb:6.1f}G  {quant_guess(m.name):<8} {fit}{mark}" + (f"  [{','.join(extra)}]" if extra else ""))
+    print(f"\nMemAvailable: {avail:.1f} GB   models_dir: {cfg['models_dir']}")
+    return 0
+
+
+def do_chat(args, cfg):
+    model = resolve_model(args.model, cfg)
+    cmd = [find_bin("llama-cli", cfg), "-m", str(model),
+           "-c", str(args.ctx or cfg["ctx"]), "-ngl", ngl_value(args.ngl if args.ngl is not None else cfg["gpu_layers"])]
+    if args.threads:
+        cmd += ["-t", str(args.threads)]
+    if not args.no_mmproj:
+        mm = find_mmproj(model, args.mmproj)
+        if mm:
+            cmd += ["-mm", str(mm)]
+    if not args.no_chat_template:
+        tpl = find_template(model, args.chat_template_file)
+        if tpl:
+            cmd += ["--chat-template-file", str(tpl)]
+    cmd += clean_extra(args.extra)
+    if args.dry_run:
+        print(shlex.join(cmd))
+        return 0
+    check_fit(model, cfg, args.force)
+    print("running:", shlex.join(cmd), flush=True)
+    try:
+        return subprocess.run(cmd).returncode
+    except KeyboardInterrupt:
+        return 130
+
+
+def do_bench(args, cfg):
+    model = resolve_model(args.model, cfg)
+    cmd = [find_bin("llama-bench", cfg), "-m", str(model),
+           "-p", str(args.pp), "-n", str(args.tg),
+           "-ngl", ngl_value(args.ngl if args.ngl is not None else cfg["gpu_layers"])]
+    if args.threads:
+        cmd += ["-t", str(args.threads)]
+    cmd += clean_extra(args.extra)
+    if args.dry_run:
+        print(shlex.join(cmd))
+        return 0
+    check_fit(model, cfg, args.force)
+    return subprocess.run(cmd).returncode
+
+
+def do_wire_opencode(args, cfg):
+    """Wire (or unwire) OpenCode's default model: after this, a plain `opencode`
+    run (TUI or `opencode run`) starts on llama/<loaded model>."""
+    if args.model == "off":
+        changed, current = write_wired_default(None)
+        value = ""
+    elif "/" in args.model and args.model.startswith("llama/"):
+        value = args.model
+        changed, current = write_wired_default(value)
+    else:
+        model = resolve_model(args.model, cfg)
+        value = f"llama/{model.stem}"
+        changed, current = write_wired_default(value)
+    if getattr(args, "json", False):
+        print(json.dumps({"wired": current, "changed": changed, "config": str(opencode_config_path())}))
+    else:
+        if args.model == "off":
+            print(f"opencode default model cleared ({opencode_config_path()})" if changed else "opencode default model unchanged (not a llama/* default)")
+        else:
+            print(f"opencode default model -> {current} ({opencode_config_path()})")
+    return 0
+
+
+def _opencode_terminal_argv(opencode_bin):
+    env_term = os.environ.get("TERMINAL", "").strip()
+    candidates = []
+    if env_term:
+        candidates.append(env_term)
+    candidates += ["xdg-terminal-exec", "kitty", "foot", "alacritty", "ghostty", "wezterm", "ptyxis", "gnome-terminal"]
+    for cand in candidates:
+        term = shutil.which(cand) if "/" not in cand else (cand if Path(cand).is_file() else None)
+        if not term:
+            continue
+        name = Path(term).name
+        if name == "xdg-terminal-exec":
+            return term, [term, "sh", "-c", f"exec {shlex.quote(opencode_bin)}"]
+        if name in ("kitty", "alacritty", "ghostty"):
+            return term, [term, "-e", opencode_bin]
+        if name == "wezterm":
+            return term, [term, "start", "--", opencode_bin]
+        if name in ("foot", "ptyxis", "gnome-terminal"):
+            return term, [term, opencode_bin] if name == "foot" else [term, "--", opencode_bin]
+        return term, [term, opencode_bin]
+    return None, None
+
+
+def do_launch_opencode(args, cfg):
+    """Wire the loaded model as OpenCode's default, then open OpenCode in a terminal."""
+    pid = read_pid()
+    state = {}
+    try:
+        state = json.loads(STATE_FILE.read_text())
+    except Exception:
+        pass
+    alias = str(state.get("alias", ""))
+    if not pid_alive(pid) or not alias:
+        msg = "no model is loaded; load one first (llama-load start <model> -d, or the bar panel)"
+        if getattr(args, "json", False):
+            print(json.dumps({"launched": False, "error": msg}))
+        else:
+            print(f"error: {msg}", file=sys.stderr)
+        return 1
+    value = f"llama/{alias}"
+    changed, current = write_wired_default(value)
+    opencode_bin = shutil.which("opencode") or str(HOME / ".opencode/bin/opencode")
+    term, argv = _opencode_terminal_argv(opencode_bin)
+    if not argv:
+        msg = "no terminal found (looked for xdg-terminal-exec, kitty, foot, alacritty, ghostty, wezterm)"
+        if getattr(args, "json", False):
+            print(json.dumps({"launched": False, "error": msg, "model": current}))
+        else:
+            print(f"error: {msg}", file=sys.stderr)
+        return 1
+    if getattr(args, "dry_run", False):
+        if getattr(args, "json", False):
+            print(json.dumps({"launched": False, "dry_run": True, "terminal": term, "command": argv, "model": current, "wired_changed": changed}))
+        else:
+            print(shlex.join(argv))
+        return 0
+    subprocess.Popen(argv, cwd=str(HOME), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                     stderr=subprocess.DEVNULL, start_new_session=True)
+    if getattr(args, "json", False):
+        print(json.dumps({"launched": True, "terminal": term, "command": argv, "model": current, "wired_changed": changed}))
+    else:
+        print(f"opened OpenCode in {Path(term).name} with default model {current}: {shlex.join(argv)}")
+    return 0
+
+
+def do_download(args, cfg):
+    dest_dir = Path(cfg["models_dir"])
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    if args.url and args.url.startswith("http"):
+        url, fname = args.url, Path(args.url.split("?")[0]).name
+        if args.file:
+            fname = args.file
+    else:
+        repo, fname = args.url, args.file
+        if not repo or not fname:
+            sys.exit("usage: llama-load download <hf-owner/repo> <file.gguf>   |   llama-load download <https-url> [output-name]")
+        url = f"https://huggingface.co/{repo}/resolve/main/{fname}"
+    dest = dest_dir / (args.out or fname)
+    cmd = ["curl", "-L", "-C", "-", "--retry", "5", "--retry-delay", "5", "-o", str(dest), url]
+    print("downloading:", shlex.join(cmd))
+    rc = subprocess.run(cmd).returncode
+    if rc == 0 and dest.is_file():
+        print(f"saved: {dest} ({dest.stat().st_size/1e9:.2f} GB)")
+        print("Tip: drop the matching chat template next to it as "
+              f"'{dest.name}.chat-template.jinja' (llama-load uses it automatically), then: llama-load list")
+    return rc
+
+
+def do_update(args, cfg):
+    src = Path(cfg["llama_cpp_dir"])
+    if not (src / ".git").is_dir():
+        cmd = ["git", "clone", "--depth", "1", "https://github.com/ggml-org/llama.cpp.git", str(src)]
+        print(shlex.join(cmd)); subprocess.run(cmd, check=True)
+    else:
+        subprocess.run(["git", "-C", str(src), "pull", "--ff-only"], check=True)
+    subprocess.run(["git", "-C", str(src), "log", "--oneline", "-1"], check=True)
+    build = src / "build"
+    if not (build / "CMakeCache.txt").is_file():
+        subprocess.run(["cmake", "-S", str(src), "-B", str(build), "-DCMAKE_BUILD_TYPE=Release",
+                        "-DGGML_VULKAN=ON", "-DGGML_NATIVE=ON", "-DLLAMA_CURL=ON", "-G", "Ninja"], check=True)
+    subprocess.run(["cmake", "--build", str(build), "-j", str(os.cpu_count() or 4),
+                    "--target", "llama-cli", "llama-server", "llama-bench"], check=True)
+    for name in ("llama-cli", "llama-server", "llama-bench"):
+        link = HOME / ".local" / "bin" / name
+        target = build / "bin" / name
+        if target.is_file():
+            link.unlink(missing_ok=True)
+            link.symlink_to(target)
+            print(f"linked {link} -> {target}")
+    subprocess.run([find_bin("llama-cli", cfg), "--version"])
+    return 0
+
+
+def add_common(p):
+    p.add_argument("--port", type=int, default=None, help="server port (default config: 8080)")
+    p.add_argument("--host", default=None, help="bind host (default config: 127.0.0.1)")
+    p.add_argument("-c", "--ctx", type=int, default=None, help="context size (default config: 32768)")
+    p.add_argument("-ngl", "--gpu-layers", dest="ngl", default=None,
+                   help="'all' (99), 'none' (0), or a layer count; Vulkan iGPU offload on this machine")
+    p.add_argument("-t", "--threads", type=int, default=0, help="CPU threads (0 = llama.cpp default)")
+    p.add_argument("--mmproj", default=None, help="explicit mmproj path, or 'none'")
+    p.add_argument("--no-mmproj", action="store_true", help="do not auto-load a sibling mmproj")
+    p.add_argument("--chat-template-file", default=None, help="explicit chat template .jinja file, or 'none'")
+    p.add_argument("--no-chat-template", action="store_true", help="use the template embedded in the GGUF")
+    p.add_argument("--force", action="store_true", help="allow models larger than available RAM")
+    p.add_argument("--dry-run", action="store_true", help="print the command and exit")
+    # NOTE: unknown flags are captured in main() via parse_known_args and passed through to llama.cpp.
+
+
+def main(argv=None):
+    cfg = load_config()
+    ap = argparse.ArgumentParser(prog="llama-load", description="Universal llama.cpp GGUF loader (any model in ~/Models).")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    p = sub.add_parser("list", help="list models in the models dir")
+    p.add_argument("--json", action="store_true", help="machine-readable JSON (for the Aequalyn bar plugin)")
+    p.set_defaults(fn=lambda a: do_list(cfg, a))
+
+    for name, help_text, fg in (("start", "start llama-server (foreground; -d for detached)", False),
+                                ("serve", "start llama-server in foreground (systemd)", True)):
+        p = sub.add_parser(name, help=help_text)
+        p.add_argument("model", nargs="?", default=None, help="model name/path/substring (default: config default_model)")
+        add_common(p)
+        p.add_argument("-d", "--detach", action="store_true", help="(start only) run in background, wait for /health")
+        p.add_argument("-a", "--alias", default=None, help="API model alias (default: model file stem)")
+        p.add_argument("-np", "--parallel", type=int, default=0, help="parallel slots (0 = default)")
+        p.set_defaults(fn=lambda a, fg=fg: do_start(a, cfg, foreground=(fg or not a.detach)))
+
+    p = sub.add_parser("chat", help="run llama-cli (interactive chat, or pass -p prompt after --)")
+    p.add_argument("model", nargs="?", default=None)
+    # chat has no port/host/alias semantics; reuse the common flags minus those effects
+    p.add_argument("--port", type=int, default=None); p.add_argument("--host", default=None)
+    p.add_argument("-c", "--ctx", type=int, default=None)
+    p.add_argument("-ngl", "--gpu-layers", dest="ngl", default=None)
+    p.add_argument("-t", "--threads", type=int, default=0)
+    p.add_argument("--mmproj", default=None); p.add_argument("--no-mmproj", action="store_true")
+    p.add_argument("--chat-template-file", default=None); p.add_argument("--no-chat-template", action="store_true")
+    p.add_argument("--force", action="store_true"); p.add_argument("--dry-run", action="store_true")
+    p.set_defaults(fn=lambda a: do_chat(a, cfg))
+
+    p = sub.add_parser("bench", help="run llama-bench (prompt/gen throughput)")
+    p.add_argument("model", nargs="?", default=None)
+    p.add_argument("-p", dest="pp", type=int, default=128, help="prompt tokens (llama-bench -p)")
+    p.add_argument("-n", dest="tg", type=int, default=128, help="gen tokens (llama-bench -n)")
+    p.add_argument("-ngl", "--gpu-layers", dest="ngl", default=None)
+    p.add_argument("-t", "--threads", type=int, default=0)
+    p.add_argument("--force", action="store_true"); p.add_argument("--dry-run", action="store_true")
+    p.set_defaults(fn=lambda a: do_bench(a, cfg))
+
+    p = sub.add_parser("stop", help="stop the detached/foreground server recorded in the pidfile")
+    p.set_defaults(fn=lambda a: do_stop(cfg))
+    p = sub.add_parser("status", help="show pid, model, endpoint and /health")
+    p.add_argument("--json", action="store_true", help="machine-readable JSON (for the Aequalyn bar plugin)")
+    p.set_defaults(fn=lambda a: do_status(cfg, a))
+
+    p = sub.add_parser("wire-opencode", help="set/clear OpenCode's default model (llama/<id> or off)")
+    p.add_argument("model", help="model id/substring loaded in the server, 'llama/<id>', or 'off'")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(fn=lambda a: do_wire_opencode(a, cfg))
+
+    p = sub.add_parser("launch-opencode", help="wire the loaded model and open OpenCode in a terminal")
+    p.add_argument("--json", action="store_true")
+    p.add_argument("--dry-run", action="store_true", help="print the terminal command instead of launching")
+    p.set_defaults(fn=lambda a: do_launch_opencode(a, cfg))
+    p = sub.add_parser("logs", help="show server log")
+    p.add_argument("-n", type=int, default=100, help="lines to show")
+    p.add_argument("-f", "--follow", action="store_true")
+    def _logs(a):
+        if not LOG_FILE.is_file():
+            print(f"no log yet: {LOG_FILE}")
+            return 0
+        if a.follow:
+            print("".join(LOG_FILE.read_text(errors="replace").splitlines(True)[-a.n:]), end="")
+            try:
+                with open(LOG_FILE) as fh:
+                    while True:
+                        line = fh.readline()
+                        if line:
+                            print(line, end="", flush=True)
+                        else:
+                            time.sleep(0.5)
+            except KeyboardInterrupt:
+                return 0
+        print("".join(LOG_FILE.read_text(errors="replace").splitlines(True)[-a.n:]), end="")
+        return 0
+    p.set_defaults(fn=_logs)
+
+    p = sub.add_parser("download", help="download a GGUF from Hugging Face into the models dir")
+    p.add_argument("url", help="<hf-owner/repo> or an https:// URL")
+    p.add_argument("file", nargs="?", default=None, help="file name in the repo (for repo form)")
+    p.add_argument("-o", "--out", default=None, help="output file name (default: repo file name)")
+    p.set_defaults(fn=lambda a: do_download(a, cfg))
+
+    p = sub.add_parser("update", help="git pull + rebuild latest llama.cpp, relink into ~/.local/bin")
+    p.set_defaults(fn=lambda a: do_update(a, cfg))
+
+    args, unknown = ap.parse_known_args(argv)
+    args.extra = unknown  # passthrough flags for llama-server / llama-cli / llama-bench
+    return args.fn(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
